@@ -8,8 +8,8 @@ A draft Qubic smart contract **designed** to keep QU safe from:
 
 > Using K12 does not by itself make an authorisation protocol secure. This project does **not** claim to be "quantum-safe": the protocol still needs its own analysis and an independent cryptographic review.
 
-> **Status: draft v3.1. Not audited.**
-> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). Neither v3 nor v3.1 has been through their CI yet.
+> **Status: draft v3.2. Not audited.**
+> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). None of v3, v3.1 or v3.2 has been through their CI yet.
 > Fees, delays and table sizes are placeholders for a computor vote.
 
 ---
@@ -46,6 +46,8 @@ Think of the vault as a **safe with a combination lock**, kept on the Qubic netw
    - **"First seen":** the contract notes the moment your combination first appears on chain, even in a reveal that failed. Envelopes posted after that moment can never be used.
    - **The minimum wait is longer than Qubic's queue for future transactions** (about 10 minutes, 2,666 ticks). So even if someone spots your reveal while it's still queued, it still lands in time to win.
 5. **After the wait, anyone with a Qubic balance can press "pay out".** The QU goes where *your* envelope said. Each withdrawal also sets a brand-new combination for next time.
+
+**Sent QU to the contract's address by mistake?** A plain transfer to the contract address doesn't go into any vault, but it isn't lost either: the contract sends it straight back to the sender, as Qubic's QX contract does. To put QU in a vault, use **Move to vault** (the `Deposit` or `CreateVault` procedure). QU that another *contract* sends without calling a procedure can't be returned (Qubic forbids that), so they go to the fee pool, and the books stay exact either way.
 
 The **guardian** is a second key kept somewhere else: a phone in a drawer, a hardware wallet in a safe, or a trusted person. During the waiting period the guardian can say **"stop"**. That cancels the withdrawal and moves the safe onto the guardian's backup combination. If someone forces you to open the safe, steals your seed, or you panic-sell, the guardian stops it.
 
@@ -122,7 +124,7 @@ Unless stated otherwise, the results below are for **v3**, run on Linux with the
 
 The official-harness results for v2 are in [External review](#external-review-primequbic).
 
-### Unit tests: 25, all passing
+### Unit tests: 28, all passing
 
 | Test | What it proves |
 |---|---|
@@ -151,6 +153,9 @@ The official-harness results for v2 are in [External review](#external-review-pr
 | ReviewF2AcceptanceAttackerCannotStealOwnerStillRecovers | *(review F2)* The owner's secret leaks in a reveal sent too early, the attacker commits, and an epoch past commit expiry runs. The attacker gets nothing and the owner still withdraws |
 | LimitDroppedRevealNeverRebroadcastLosesWithoutGuardian | Documents a limit rather than a fixed bug: a dropped, never-rebroadcast reveal loses the vault without a guardian; with a guardian, the guardian cancels |
 | RefusedDepositRefundKeepsBooksStraight | A commit deposit that can't be refunded (the committer is a contract that can't receive) stays accounted for |
+| PlainTransferByMistakeIsSentBack | QU sent straight to the contract address come back to the sender in full; no vault is touched |
+| UnsolicitedQuFromContractsAreBookedNotLost | QU from another contract (a transfer, a donation, or a plain transfer that can't be returned) go to the fee pool; the books stay exact |
+| ProcedureRewardsAreNotCountedTwice | Invocation rewards, which also pass through the incoming-transfer callback, are booked once, by the procedure |
 
 ### Fuzz tests: 3, all passing
 
@@ -162,7 +167,7 @@ The official-harness results for v2 are in [External review](#external-review-pr
 
 **How the quantum attack is simulated:** no test can run Shor's algorithm on a 256-bit curve. The tests simulate what that algorithm would *give* an attacker instead: the ability to sign as any identity and move any plain balance (`forgeTransfer`, and passing any identity as the caller). The one thing the attacker still can't do is invert K12, which is the only thing the vault relies on.
 
-Fuzz campaigns, run on v3 and repeated on v3.1 with identical results (the fuzzers are deterministic and v3.1 adds no path they reach). The fuzzers now move the clock up to 40 ticks per step because of the 3,000-tick minimum window, so each run completes fewer withdrawals than the v2 runs did:
+Fuzz campaigns, run on v3 and repeated on v3.1 and v3.2 with identical results. The fuzzers are deterministic, and the later versions add no path they reach. From v3.2 the mock also runs the incoming-transfer callback on every procedure call, as core does. The fuzzers now move the clock up to 40 ticks per step because of the 3,000-tick minimum window, so each run completes fewer withdrawals than the v2 runs did:
 
 | Run | Seeds × steps | Result |
 |---|---|---|
@@ -171,9 +176,9 @@ Fuzz campaigns, run on v3 and repeated on v3.1 with identical results (the fuzze
 
 For v2, the default run gave 5,993 honest payouts and the deep run 31,276, with 0 failures. PRIMEQUBIC reproduced the same v2 fuzz numbers in the official harness.
 
-### Mutation testing: 46 / 46 caught
+### Mutation testing: 49 / 49 caught
 
-`tools/mutate.py` disables or weakens one safeguard at a time and reruns every test. A safeguard counts as covered only if some test fails without it. All 46 mutations were caught:
+`tools/mutate.py` disables or weakens one safeguard at a time and reruns every test. A safeguard counts as covered only if some test fails without it. All 49 mutations were caught:
 
 - **Oldest commit wins:** rule flipped; rule removed.
 - **First seen (new in v3):**
@@ -226,6 +231,10 @@ For v2, the default run gave 5,993 honest payouts and the deep run 31,276, with 
   - too-early commit not pinned
   - pinned commits pruned
   - refused deposit refund not booked
+- **New in v3.2:**
+  - procedure rewards booked again by the callback
+  - mistaken plain transfer not returned
+  - unsolicited QU not booked
 
 Mutation testing has found two test gaps so far, both now covered:
 
@@ -242,7 +251,7 @@ Mutation testing has found two test gaps so far, both now covered:
 
 ### Not run yet
 
-- **v3.1** in the official qubic/core harness and `qubic/contract-verify`. v2 passed both in PRIMEQUBIC's CI, and they offered to run later commits. `RefusedPayoutLeavesVaultAndClaimUntouched` uses a different refusing destination in the official harness (QPUMP before its construction epoch), and that branch hasn't been compiled there yet.
+- **v3.2** in the official qubic/core harness and `qubic/contract-verify`. v2 passed both in PRIMEQUBIC's CI, and they offered to run later commits. `RefusedPayoutLeavesVaultAndClaimUntouched` uses a different refusing destination in the official harness (QPUMP before its construction epoch), and that branch hasn't been compiled there yet.
 - An audit, and an independent cryptographic review.
 
 ---
@@ -282,6 +291,7 @@ scripts/                       run_tests.sh, run_mutations.sh
 | Procedure | 4 | Reveal(vaultId, secret, destination, nextLock, nextCancelLock, nextBackupLock, amount, newDelayTicks, guardianAction) | REVEAL_FEE |
 | Procedure | 5 | Finalize(vaultId) | 0 (anyone with a balance can call it) |
 | Procedure | 6 | Cancel(vaultId, cancelSecret) | CANCEL_FEE |
+| System | — | POST_INCOMING_TRANSFER | Returns plain transfers sent by mistake; books other unsolicited QU |
 | Function | 1 | GetVault(vaultId) | |
 | Function | 2 | GetCommit(commitHash) | |
 | Function | 3 | ComputeCommitHash(preimage) | Test vectors only; it sends the secret to the node |

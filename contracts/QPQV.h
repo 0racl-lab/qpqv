@@ -1,7 +1,7 @@
 using namespace QPI;
 
 // ============================================================================
-// QPQV - QU Post-Quantum Vault (DRAFT v3.1, not audited)
+// QPQV - QU Post-Quantum Vault (DRAFT v3.2, not audited)
 //
 // PURPOSE
 //   Holds QU so that it can only be withdrawn by someone who knows a secret
@@ -124,8 +124,12 @@ using namespace QPI;
 // INVARIANT
 //   Contract spectrum balance == sum of vault balances + feePool
 //                                + sum of live commit deposits.
+//   Plain transfers sent to the contract address by mistake are returned
+//   (POST_INCOMING_TRANSFER); other unsolicited QU go to the fee pool.
 //
 // REVIEW HISTORY
+//   v3.2 returns plain transfers sent to the contract address by mistake and
+//   books any other unsolicited QU, so they can no longer break the books.
 //   v3.1 checks the result of every payout transfer (a refused transfer leaves
 //   the vault and claim untouched) and pins a commit that was revealed too
 //   early, so it is never pruned.
@@ -272,6 +276,8 @@ public:
         uint64 totalForfeited;
         uint64 totalBurned;
         uint64 totalDividends;
+        uint64 totalReturnedTransfers;   // plain transfers sent here by mistake and sent back
+        uint64 totalUnsolicitedIncome;   // QU that arrived outside any procedure and could not be returned
     };
 
     // ------------------------------------------------------------------
@@ -359,6 +365,8 @@ public:
         uint64 totalForfeited;
         uint64 totalBurned;
         uint64 totalDividends;
+        uint64 totalReturnedTransfers;
+        uint64 totalUnsolicitedIncome;
         uint64 createFee;
         uint64 depositFee;
         uint64 commitFee;
@@ -387,6 +395,8 @@ public:
         output.totalForfeited = state.get().totalForfeited;
         output.totalBurned = state.get().totalBurned;
         output.totalDividends = state.get().totalDividends;
+        output.totalReturnedTransfers = state.get().totalReturnedTransfers;
+        output.totalUnsolicitedIncome = state.get().totalUnsolicitedIncome;
         output.createFee = QPQV_CREATE_FEE;
         output.depositFee = QPQV_DEPOSIT_FEE;
         output.commitFee = QPQV_COMMIT_FEE;
@@ -1060,6 +1070,32 @@ public:
     // ------------------------------------------------------------------
     INITIALIZE()
     {
+    }
+
+    // QU that reach the contract outside its own procedures.
+    //   - Invocation rewards of QPQV procedures (procedureTransaction, or a call from another
+    //     contract) also arrive here: the procedure itself books or refunds them, so skip.
+    //   - A plain transfer sent here by mistake (standardTransaction) is sent straight back,
+    //     as QX does. Sending QU to the contract address never opens or funds a vault.
+    //   - Anything else (a transfer from another contract, a donation, dividends, an IPO
+    //     refund), or a return that fails, is booked to the fee pool so the books stay exact.
+    //     Core forbids transfers to contracts inside this callback, so contract senders
+    //     cannot be refunded here.
+    POST_INCOMING_TRANSFER()
+    {
+        if (input.type == TransferType::procedureTransaction
+            || input.type == TransferType::procedureInvocationByOtherContract)
+        {
+            return;
+        }
+        if (input.type == TransferType::standardTransaction
+            && qpi.transfer(input.sourceId, input.amount) >= 0)
+        {
+            state.mut().totalReturnedTransfers += input.amount;
+            return;
+        }
+        state.mut().feePool += input.amount;
+        state.mut().totalUnsolicitedIncome += input.amount;
     }
 
     struct END_EPOCH_locals

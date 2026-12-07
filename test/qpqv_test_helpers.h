@@ -24,6 +24,14 @@ static void forgeTransfer(const id& from, const id& to, sint64 amount)
 #endif
 }
 
+// QU arriving at the contract outside a procedure: move the funds, then run the callback,
+// as core does for a plain transaction or a transfer from another contract.
+static void transferToQpqv(const id& from, sint64 amount, uint8 type)
+{
+    forgeTransfer(from, QPQV_ID, amount);
+    notifyContractOfIncomingTransfer(from, QPQV_ID, amount, type);
+}
+
 // A contract address whose incoming transfers fail, as in core's __transfer for a contract
 // that is in an error state, not yet constructed or past destruction.
 static id refusingContractDestination()

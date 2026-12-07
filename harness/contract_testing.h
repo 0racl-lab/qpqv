@@ -37,6 +37,22 @@ constexpr uint64 MAX_INPUT_SIZE = 1024;
 
 namespace QPI
 {
+    namespace TransferType
+    {
+        constexpr uint8 standardTransaction = 0;
+        constexpr uint8 procedureTransaction = 1;
+        constexpr uint8 qpiTransfer = 2;
+        constexpr uint8 qpiDistributeDividends = 3;
+        constexpr uint8 revenueDonation = 4;
+        constexpr uint8 ipoBidRefund = 5;
+        constexpr uint8 procedureInvocationByOtherContract = 6;
+    }
+    struct PostIncomingTransfer_input
+    {
+        id sourceId;
+        sint64 amount;
+        uint8 type;
+    };
     template <typename T> inline static constexpr T div(T a, T b) { return b ? (a / b) : T(0); }
 
     template <typename K, typename V, uint64 L>
@@ -102,9 +118,13 @@ static inline void mockMoveEnergy(const id& from, const id& to, sint64 a)
 }
 static inline long long getBalance(const id& u) { auto it = g_spectrum.find(u); return it == g_spectrum.end() ? 0 : it->second; }
 
+// Contract ids are id(index, 0, 0, 0) with a small index, as in core.
+static inline bool mockIsContractId(const id& x) { return x.u64._0 > 0 && x.u64._0 < 64 && !x.u64._1 && !x.u64._2 && !x.u64._3; }
+
 struct QpiContext
 {
     id self, inv; sint64 reward;
+    bool inIncomingTransferCallback = false;
     sint64 invocationReward() const { return reward; }
     id invocator() const { return inv; }
     uint32 tick() const { return system.tick; }
@@ -113,6 +133,8 @@ struct QpiContext
     sint64 transfer(const id& dest, sint64 amount) const
     {
         for (auto& r : g_refusingDestinations) if (r == dest) return -1;
+        // Core: no transfers to contracts from inside POST_INCOMING_TRANSFER (prevents nested callbacks).
+        if (inIncomingTransferCallback && mockIsContractId(dest)) return -1;
         if (amount < 0 || getBalance(self) < amount) return getBalance(self) - amount;
         g_spectrum[self] -= amount; g_spectrum[dest] += amount; return g_spectrum[self];
     }
@@ -173,6 +195,8 @@ inline std::map<int, Handler> g_sys; // 0 init, 1 end epoch
 struct NoData {};
 #define INITIALIZE() struct INITIALIZE_locals {}; \
     static void init(const QpiContext& qpi, const StateHandle<StateData>& state, NoData& input, NoData& output, INITIALIZE_locals& locals)
+#define POST_INCOMING_TRANSFER() \
+    static void postIncomingTransfer(const QpiContext& qpi, const StateHandle<StateData>& state, PostIncomingTransfer_input& input)
 #define END_EPOCH_WITH_LOCALS() \
     static void endEpoch(const QpiContext& qpi, const StateHandle<StateData>& state, NoData& input, NoData& output, END_EPOCH_locals& locals)
 
@@ -219,6 +243,14 @@ protected:
         if (g_spectrum.find(user) == g_spectrum.end() || amount < 0 || getBalance(user) < amount) return false;
         g_spectrum[user] -= amount; g_spectrum[cid()] += amount;
         I in = input;
+        if (amount > 0)
+        {
+            // Core runs POST_INCOMING_TRANSFER for the invocation reward before the procedure.
+            QpiContext cb{ cid(), cid(), 0, true };
+            StateHandle<QPQV::StateData> h{ st.get() };
+            PostIncomingTransfer_input pin{ user, amount, TransferType::procedureTransaction };
+            QPQV::postIncomingTransfer(cb, h, pin);
+        }
         QpiContext q{ cid(), user, amount };
         g_procs.at(n)(q, st.get(), &in, &output);
         return true;
@@ -231,6 +263,16 @@ protected:
         g_funcs.at(n)(q, st.get(), &in, &output);
     }
 };
+
+// Same name and meaning as core test/common_def.cpp: run the contract's incoming-transfer callback.
+static inline void notifyContractOfIncomingTransfer(const id& source, const id& dest, long long amount, unsigned char type)
+{
+    if (amount <= 0 || !(dest == id(QPQV_CONTRACT_INDEX, 0, 0, 0))) return;
+    QpiContext cb{ dest, dest, 0, true };
+    StateHandle<QPQV::StateData> h{ (QPQV::StateData*)contractStates[QPQV_CONTRACT_INDEX] };
+    PostIncomingTransfer_input pin{ source, amount, type };
+    QPQV::postIncomingTransfer(cb, h, pin);
+}
 
 // ---------------- tiny gtest stand-in ----------------
 inline int g_fail = 0, g_tests = 0;

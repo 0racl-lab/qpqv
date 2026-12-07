@@ -666,3 +666,55 @@ TEST(ContractQPQV, RefusedDepositRefundKeepsBooksStraight)
     t.checkInvariant();
     allowContractDestination(committer);
 }
+
+// ---------------------------------------------------------------- QU sent to the contract address
+
+TEST(ContractQPQV, PlainTransferByMistakeIsSentBack)
+{
+    // Someone sends QU straight to the QPQV address instead of calling Deposit.
+    ContractTestingQpqv t; Fixture f;
+    const id clumsy(21, 21, 21, 21);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(clumsy, 7000000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 1000);
+    uint64 poolBefore = t.state()->feePool;
+    transferToQpqv(clumsy, 7000000000LL, QPI::TransferType::standardTransaction);
+    EXPECT_EQ(getBalance(clumsy), 7000000000LL);                   // all of it came back
+    EXPECT_EQ(t.state()->totalReturnedTransfers, 7000000000ULL);
+    EXPECT_EQ(t.state()->feePool, poolBefore);
+    EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 1000ULL);       // no vault was touched
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, UnsolicitedQuFromContractsAreBookedNotLost)
+{
+    // Core forbids paying a contract back from inside the callback, so QU from another
+    // contract (a qpi.transfer, a donation, dividends) can't be returned: they go to the fee pool.
+    ContractTestingQpqv t; Fixture f;
+    const id otherContract(5, 0, 0, 0);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(otherContract, 3000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 1000);
+    uint64 poolBefore = t.state()->feePool;
+    transferToQpqv(otherContract, 1000, QPI::TransferType::qpiTransfer);
+    transferToQpqv(otherContract, 1000, QPI::TransferType::revenueDonation);
+    transferToQpqv(otherContract, 1000, QPI::TransferType::standardTransaction);   // return refused, booked
+    EXPECT_EQ(t.state()->feePool, poolBefore + 3000);
+    EXPECT_EQ(t.state()->totalUnsolicitedIncome, 3000ULL);
+    EXPECT_EQ(t.state()->totalReturnedTransfers, 0ULL);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, ProcedureRewardsAreNotCountedTwice)
+{
+    // Invocation rewards also pass through POST_INCOMING_TRANSFER. They must be booked once,
+    // by the procedure, and never returned or added to the pool by the callback.
+    ContractTestingQpqv t; Fixture f;
+    t.fund(OWNER, 10000000000LL);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000), QPQV_SUCCESS);
+    EXPECT_EQ(t.deposit(OWNER, f.vaultId, QPQV_DEPOSIT_FEE + 7000), QPQV_SUCCESS);
+    EXPECT_EQ(t.state()->totalUnsolicitedIncome, 0ULL);
+    EXPECT_EQ(t.state()->totalReturnedTransfers, 0ULL);
+    EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 12000ULL);
+    t.checkInvariant();
+}
