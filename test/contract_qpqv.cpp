@@ -544,3 +544,125 @@ TEST(ContractQPQV, FailedRevealPublishesSecretButFirstSeenRuleBlocksAttacker)
     EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
     t.checkInvariant();
 }
+
+TEST(ContractQPQV, RefusedPayoutLeavesVaultAndClaimUntouched)
+{
+    // Review F1: Finalize must check qpi.transfer. Core refuses transfers to a contract
+    // that is in an error state, not yet constructed or past destruction.
+    ContractTestingQpqv t; Fixture f;
+    t.fund(OWNER, 10000000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL);
+    const id dest = refusingContractDestination();
+    auto p = pre(f.vaultId, f.s0, dest, f.l1, 2000000000ULL);
+    EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_SUCCESS);
+    t.ticks(D0);
+    auto fo = t.finalize(OWNER, f.vaultId);
+    EXPECT_EQ(fo.returnCode, QPQV_ERR_TRANSFER_FAILED);
+    EXPECT_EQ(fo.paid, 0ULL);
+    auto v = t.getVault(f.vaultId);
+    EXPECT_EQ(v.vault.balance, 5000000000ULL);
+    EXPECT_TRUE(v.hasClaim);
+    EXPECT_EQ(v.vault.lock, f.l0);
+    t.checkInvariant();
+    // Once the destination can receive again, the same claim pays out.
+    allowContractDestination(dest);
+    fo = t.finalize(OWNER, f.vaultId);
+    EXPECT_EQ(fo.returnCode, QPQV_SUCCESS);
+    EXPECT_EQ(fo.paid, 2000000000ULL);
+    EXPECT_EQ(getBalance(dest), 2000000000LL);
+    EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 3000000000ULL);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, ReviewF2AcceptanceAttackerCannotStealOwnerStillRecovers)
+{
+    // Review F2 acceptance test, on the v3 design (no guardian on the vault):
+    // the owner's correct secret reaches the chain in a reveal that FAILS (sent too early),
+    // the attacker commits its own action right after, and an END_EPOCH far past the commit
+    // expiry runs. The attacker must not receive the funds, and the owner must still be
+    // able to recover them with its original commit.
+    ContractTestingQpqv t; Fixture f;
+    t.fund(OWNER, 10000000000LL);
+    t.fund(ATTACKER, 100000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL);
+    auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 5000000000ULL);
+    id h = k12(&owner, sizeof(owner));
+    EXPECT_EQ(t.commit(OWNER, h), QPQV_SUCCESS);
+    t.ticks(1);
+    EXPECT_EQ(t.reveal(OWNER, owner), QPQV_ERR_COMMIT_TOO_YOUNG);         // secret now public
+    t.ticks(3);
+    auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, id(66, 66, 66, 66), 5000000000ULL);
+    EXPECT_EQ(t.commit(ATTACKER, k12(&evil, sizeof(evil))), QPQV_SUCCESS);
+    t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 2);
+    t.endEpoch();
+    EXPECT_TRUE(t.getCommit(h).exists);                                   // pinned, not pruned
+    EXPECT_FALSE(t.getCommit(k12(&evil, sizeof(evil))).exists);           // attacker commit pruned
+    EXPECT_EQ(t.reveal(ATTACKER, evil), QPQV_ERR_COMMIT_NOT_FOUND);
+    auto evil2 = pre(f.vaultId, f.s0, ATTACKER_DEST, id(67, 67, 67, 67), 5000000000ULL);
+    EXPECT_EQ(t.commitAndReveal(ATTACKER, evil2), QPQV_ERR_COMMIT_AFTER_SEEN);
+    EXPECT_EQ(t.reveal(OWNER, owner), QPQV_SUCCESS);                      // owner recovers
+    t.ticks(D0);
+    EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
+    EXPECT_EQ(getBalance(OWNER_DEST), 5000000000LL);
+    EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, LimitDroppedRevealNeverRebroadcastLosesWithoutGuardian)
+{
+    // Documents a liveness assumption, not a bug that is fixed. A reveal that is broadcast but
+    // NEVER executed is seen off-chain, so the first-seen rule cannot record it. If the owner
+    // (or a watchtower holding the reveal) never rebroadcasts it during the attacker's whole
+    // window, the attacker's claim completes. With a guardian, the guardian cancels instead.
+    for (int guarded = 0; guarded < 2; guarded++)
+    {
+        ContractTestingQpqv t; Fixture f;
+        t.fund(OWNER, 10000000000LL);
+        t.fund(ATTACKER, 100000000LL);
+        t.fund(GUARDIAN, 100000000LL);
+        t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL,
+                 guarded ? lockOf(f.cancel0) : NULL_ID, guarded ? lockOf(f.backup0) : NULL_ID);
+        auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 5000000000ULL);
+        t.commit(OWNER, k12(&owner, sizeof(owner)));
+        t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+        // owner's reveal is broadcast and dropped; the owner then goes silent
+        auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, NULL_ID, 0);
+        EXPECT_EQ(t.commitAndReveal(ATTACKER, evil), QPQV_SUCCESS);
+        if (guarded)
+        {
+            EXPECT_EQ(t.cancel(GUARDIAN, f.vaultId, f.cancel0).returnCode, QPQV_SUCCESS);
+        }
+        t.ticks(D0);
+        auto fo = t.finalize(ATTACKER, f.vaultId);
+        if (guarded)
+        {
+            EXPECT_EQ(fo.returnCode, QPQV_ERR_NO_CLAIM);
+            EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
+        }
+        else
+        {
+            EXPECT_EQ(fo.returnCode, QPQV_SUCCESS);
+            EXPECT_EQ(getBalance(ATTACKER_DEST), 5000000000LL);   // the residual risk, stated plainly
+        }
+        t.checkInvariant();
+    }
+}
+
+TEST(ContractQPQV, RefusedDepositRefundKeepsBooksStraight)
+{
+    // A contract can commit on someone's behalf; if it cannot receive when the deposit is
+    // refunded, the deposit must still be accounted for (it moves to the fee pool).
+    ContractTestingQpqv t; Fixture f;
+    t.fund(OWNER, 10000000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 1000);
+    const id committer = refusingContractDestination();
+    t.fund(committer, 100000000LL);
+    auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1);
+    EXPECT_EQ(t.commit(committer, k12(&p, sizeof(p))), QPQV_SUCCESS);
+    t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+    uint64 forfeitedBefore = t.state()->totalForfeited;
+    EXPECT_EQ(t.reveal(OWNER, p), QPQV_SUCCESS);
+    EXPECT_EQ(t.state()->totalForfeited, forfeitedBefore + QPQV_COMMIT_DEPOSIT_BASE);
+    t.checkInvariant();
+    allowContractDestination(committer);
+}

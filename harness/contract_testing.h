@@ -92,6 +92,7 @@ struct MockSystem { uint16 epoch = 0; uint32 tick = 0; };
 inline MockSystem g_mockSystem;
 #define system g_mockSystem
 inline std::map<id, sint64> g_spectrum;
+inline std::vector<id> g_refusingDestinations;   // stands in for contracts that cannot receive (error, not built, destroyed)
 inline sint64 g_dividendsPaid = 0;
 static inline void increaseEnergy(const id& u, sint64 a) { g_spectrum[u] += a; }
 #define QPQV_MOCK_HARNESS 1
@@ -111,6 +112,7 @@ struct QpiContext
     template <typename T> id K12(const T& d) const { id o; KangarooTwelve(&d, sizeof(T), &o, 32); return o; }
     sint64 transfer(const id& dest, sint64 amount) const
     {
+        for (auto& r : g_refusingDestinations) if (r == dest) return -1;
         if (amount < 0 || getBalance(self) < amount) return getBalance(self) - amount;
         g_spectrum[self] -= amount; g_spectrum[dest] += amount; return g_spectrum[self];
     }
@@ -190,7 +192,7 @@ class ContractTesting
 protected:
     std::unique_ptr<QPQV::StateData> st;
     static id cid() { return id(QPQV_CONTRACT_INDEX, 0, 0, 0); }
-    void initEmptySpectrum() { g_spectrum.clear(); g_dividendsPaid = 0; }
+    void initEmptySpectrum() { g_spectrum.clear(); g_dividendsPaid = 0; g_refusingDestinations.clear(); }
     void initEmptyUniverse() {}
     void checkContractExecCleanup() {}
     void initContract()

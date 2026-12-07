@@ -1,7 +1,7 @@
 using namespace QPI;
 
 // ============================================================================
-// QPQV - QU Post-Quantum Vault (DRAFT v3, not audited)
+// QPQV - QU Post-Quantum Vault (DRAFT v3.1, not audited)
 //
 // PURPOSE
 //   Holds QU so that it can only be withdrawn by someone who knows a secret
@@ -107,6 +107,10 @@ using namespace QPI;
 //     NULL_ID or this contract. Reveal rejects it; the first-seen rule then
 //     blocks everyone else, but the owner also needs the guardian to recover.
 //   - Broadcast the reveal for the nearest possible tick, never far ahead.
+//   - Keep rebroadcasting a broadcast reveal until it executes. A dropped
+//     reveal exposes the secret off-chain, where the first-seen rule cannot
+//     record it; on a vault without a guardian the owner must land the reveal
+//     inside the window of any claim an attacker opens from it.
 //   - With guardianAction == 1, set both next guardian locks or neither
 //     (neither = remove guardian). A half-set pair is ignored at Finalize.
 //   - Choose delayTicks long enough for the owner to re-broadcast a dropped
@@ -122,6 +126,9 @@ using namespace QPI;
 //                                + sum of live commit deposits.
 //
 // REVIEW HISTORY
+//   v3.1 checks the result of every payout transfer (a refused transfer leaves
+//   the vault and claim untouched) and pins a commit that was revealed too
+//   early, so it is never pruned.
 //   v3 fixes two findings from the PRIMEQUBIC review of commit 265daf2, both
 //   reproduced in the official qubic/core harness: a payout to this contract
 //   orphaned QU, and a full claim table rejected a correct secret after it was
@@ -166,6 +173,7 @@ constexpr uint8 QPQV_ERR_NO_CLAIM = 11;
 constexpr uint8 QPQV_ERR_WINDOW_OPEN = 12;
 constexpr uint8 QPQV_ERR_NO_GUARDIAN = 13;
 constexpr uint8 QPQV_ERR_COMMIT_AFTER_SEEN = 14;
+constexpr uint8 QPQV_ERR_TRANSFER_FAILED = 15;
 
 // Log types
 constexpr uint32 QPQV_LOG_CREATED = 1;
@@ -222,6 +230,8 @@ public:
         id committer;            // receives the deposit back on a successful Reveal
         uint64 deposit;
         uint32 tick;
+        bit pinned;              // a correct secret was revealed against this commit too early: never
+                                 // pruned, so the owner can still use it after the secret became public
     };
 
     struct CommitPreimage
@@ -730,7 +740,11 @@ public:
         }
         else if (qpi.tick() < locals.info.tick + QPQV_MIN_COMMIT_AGE_TICKS)
         {
+            // Valid commit, older than the first sighting, revealed too early. Keep it alive:
+            // after the secret is public no newer commit can ever be used for this lock.
             output.returnCode = QPQV_ERR_COMMIT_TOO_YOUNG;
+            locals.info.pinned = true;
+            state.mut().commits.set(locals.commitHash, locals.info);
         }
         else if (input.nextLock == NULL_ID && (input.destination == NULL_ID || input.destination == SELF))
         {
@@ -781,7 +795,12 @@ public:
         state.mut().totalCommitDeposits -= locals.info.deposit;
         if (locals.info.deposit > 0)
         {
-            qpi.transfer(locals.info.committer, (sint64)locals.info.deposit);
+            if (qpi.transfer(locals.info.committer, (sint64)locals.info.deposit) < 0)
+            {
+                // Committer is a contract that cannot receive right now: keep the books straight.
+                state.mut().feePool += locals.info.deposit;
+                state.mut().totalForfeited += locals.info.deposit;
+            }
         }
 
         output.finalizeTick = locals.claim.windowStartTick + locals.vault.delayTicks;
@@ -806,6 +825,7 @@ public:
         Vault vault;
         Claim claim;
         Logger logger;
+        sint64 transferResult;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(Finalize)
@@ -868,7 +888,20 @@ public:
 
         if (output.paid > 0)
         {
-            qpi.transfer(locals.claim.destination, (sint64)output.paid);
+            locals.transferResult = qpi.transfer(locals.claim.destination, (sint64)output.paid);
+            if (locals.transferResult < 0)
+            {
+                // Destination refused the QU (for example a contract in an error state, not yet
+                // constructed or destroyed). Nothing moved: leave balance and claim untouched so
+                // Finalize can be retried, or the guardian can cancel.
+                output.returnCode = QPQV_ERR_TRANSFER_FAILED;
+                output.paid = 0;
+                output.closed = false;
+                locals.logger._type = QPQV_LOG_FAILURE;
+                locals.logger.code = output.returnCode;
+                LOG_INFO(locals.logger);
+                return;
+            }
         }
 
         locals.vault.balance -= output.paid;
@@ -1045,7 +1078,7 @@ public:
         while (locals.index != NULL_INDEX)
         {
             locals.info = state.get().commits.value(locals.index);
-            if (qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)
+            if (!locals.info.pinned && qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)
             {
                 state.mut().commits.removeByIndex(locals.index);
                 state.mut().totalCommitDeposits -= locals.info.deposit;

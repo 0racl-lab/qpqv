@@ -49,11 +49,15 @@ MUTATIONS = [
     ("commit: deposit not escalated", "locals.deposit = QPQV_COMMIT_DEPOSIT_BASE << locals.step;", "locals.deposit = QPQV_COMMIT_DEPOSIT_BASE;"),
     ("commit: deposit not charged", "if (qpi.invocationReward() < (sint64)(QPQV_COMMIT_FEE + locals.deposit))", "if (qpi.invocationReward() < (sint64)(QPQV_COMMIT_FEE))"),
     ("commit: duplicate hash overwrites", "        else if (state.get().commits.contains(input.commitHash))\n        {\n            output.returnCode = QPQV_ERR_COMMIT_EXISTS;\n        }\n", ""),
-    ("reveal: deposit not refunded", "qpi.transfer(locals.info.committer, (sint64)locals.info.deposit);", "locals.info.deposit = locals.info.deposit;"),
-    ("reveal: deposit refunded to caller", "qpi.transfer(locals.info.committer, (sint64)locals.info.deposit);", "qpi.transfer(qpi.invocator(), (sint64)locals.info.deposit);"),
+    ("reveal: deposit not refunded", "if (qpi.transfer(locals.info.committer, (sint64)locals.info.deposit) < 0)", "if (false)"),
+    ("reveal: deposit refunded to caller", "if (qpi.transfer(locals.info.committer, (sint64)locals.info.deposit) < 0)", "if (qpi.transfer(qpi.invocator(), (sint64)locals.info.deposit) < 0)"),
     ("end epoch: expired deposit not forfeited", "                state.mut().feePool += locals.info.deposit;\n", ""),
     ("end epoch: expired commits not pruned", "                state.mut().commits.removeByIndex(locals.index);\n", ""),
     ("deposit: fee not booked", "        state.mut().feePool += QPQV_DEPOSIT_FEE;\n", ""),
+    ("finalize: transfer result ignored", "            if (locals.transferResult < 0)\n", "            if (false)\n"),
+    ("reveal: too-early commit not pinned", "            locals.info.pinned = true;\n", ""),
+    ("end epoch: pinned commits pruned", "if (!locals.info.pinned && qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)", "if (qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)"),
+    ("reveal: refused deposit refund not booked", "                state.mut().feePool += locals.info.deposit;\n                state.mut().totalForfeited += locals.info.deposit;\n            }\n        }\n\n        output.finalizeTick", "            }\n        }\n\n        output.finalizeTick"),
 ]
 
 

@@ -24,6 +24,31 @@ static void forgeTransfer(const id& from, const id& to, sint64 amount)
 #endif
 }
 
+// A contract address whose incoming transfers fail, as in core's __transfer for a contract
+// that is in an error state, not yet constructed or past destruction.
+static id refusingContractDestination()
+{
+#ifdef QPQV_MOCK_HARNESS
+    const id dest(31, 0, 0, 0);
+    g_refusingDestinations.push_back(dest);
+    return dest;
+#else
+    // Official harness: QPUMP is constructed in epoch 238, so it cannot receive before that.
+    system.epoch = 237;
+    return id(QPUMP_CONTRACT_INDEX, 0, 0, 0);
+#endif
+}
+static void allowContractDestination(const id& dest)
+{
+#ifdef QPQV_MOCK_HARNESS
+    g_refusingDestinations.clear();
+    (void)dest;
+#else
+    (void)dest;
+    system.epoch = 240;
+#endif
+}
+
 static_assert(sizeof(QPQV::CommitPreimage) == 224, "commit preimage layout must be 224 bytes, no padding");
 
 constexpr uint16 FN_GET_VAULT = 1, FN_GET_COMMIT = 2, FN_COMPUTE = 3, FN_GET_INFO = 4;
