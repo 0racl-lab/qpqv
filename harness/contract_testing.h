@@ -145,6 +145,7 @@ inline std::map<int, Handler> g_sys; // 0 init, 1 end epoch
 
 #define LOG_INFO(m) ((void)(m))
 #define SELF_INDEX CONTRACT_INDEX
+#define SELF id(CONTRACT_INDEX, 0, 0, 0)
 
 #define QPQV_DEF_FN(name) \
     static void name(const QpiContext& qpi, const StateHandle<StateData>& state, name##_input& input, name##_output& output, name##_locals& locals)
@@ -210,9 +211,12 @@ protected:
     template <typename I, typename O>
     bool invokeUserProcedure(unsigned, uint16 n, const I& input, O& output, const id& user, sint64 amount, bool = true, bool = true)
     {
-        if (getBalance(user) < amount) { printf("  [harness] insufficient balance for invoke\n"); return false; }
+        memset((void*)&output, 0, sizeof(O));   // core zeroes output before checking the caller
+        // Mirror core: an identity that is not in the spectrum, or cannot pay the
+        // invocation reward, is ignored and the call is not executed at all.
+        if (g_spectrum.find(user) == g_spectrum.end() || amount < 0 || getBalance(user) < amount) return false;
         g_spectrum[user] -= amount; g_spectrum[cid()] += amount;
-        I in = input; memset((void*)&output, 0, sizeof(O));
+        I in = input;
         QpiContext q{ cid(), user, amount };
         g_procs.at(n)(q, st.get(), &in, &output);
         return true;

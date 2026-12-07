@@ -18,7 +18,8 @@ TEST(ContractQPQV, HappyPathWithdrawAndRotate)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(RELAYER, 10000000LL);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 5000000000ULL), QPQV_SUCCESS);
+    t.fund(ATTACKER, 1000LL);   // core ignores calls from identities that are not in the spectrum
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 5000000000ULL), QPQV_SUCCESS);
     t.checkInvariant();
 
     auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 2000000000ULL);
@@ -41,12 +42,12 @@ TEST(ContractQPQV, HappyPathWithdrawAndRotate)
     EXPECT_TRUE(v.hasClaim);
     EXPECT_EQ(t.finalize(RELAYER, f.vaultId).returnCode, QPQV_ERR_WINDOW_OPEN);
 
-    t.ticks(50);
+    t.ticks(D0 + 50);
     auto fo = t.finalize(ATTACKER, f.vaultId);       // anyone may finalize, money still goes to OWNER_DEST
     EXPECT_EQ(fo.returnCode, QPQV_SUCCESS);
     EXPECT_EQ(fo.paid, 2000000000ULL);
     EXPECT_EQ(getBalance(OWNER_DEST), 2000000000LL);
-    EXPECT_EQ(getBalance(ATTACKER), 0);
+    EXPECT_EQ(getBalance(ATTACKER), 1000);           // the caller gains nothing
 
     v = t.getVault(f.vaultId);
     EXPECT_EQ(v.vault.lock, f.l1);
@@ -66,16 +67,17 @@ TEST(ContractQPQV, AttackerWhoLearnsSecretFromRevealCannotWin)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(ATTACKER, 10000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 1000000000ULL);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 1000000000ULL);
 
     auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000000000ULL);
     EXPECT_EQ(t.commitAndReveal(OWNER, owner), QPQV_SUCCESS);
 
     // Attacker now knows s0 and builds its own claim with a younger commit.
+    // Its commit is after the secret first reached the chain: first-seen rule rejects it.
     auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, id(66, 66, 66, 66), 1000000000ULL);
-    EXPECT_EQ(t.commitAndReveal(ATTACKER, evil), QPQV_ERR_OLDER_CLAIM_EXISTS);
+    EXPECT_EQ(t.commitAndReveal(ATTACKER, evil), QPQV_ERR_COMMIT_AFTER_SEEN);
 
-    t.ticks(50);
+    t.ticks(D0 + 50);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     EXPECT_EQ(getBalance(OWNER_DEST), 1000000000LL);
     EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
@@ -88,7 +90,7 @@ TEST(ContractQPQV, OwnerOlderCommitDisplacesAttackerClaim)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(ATTACKER, 10000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 1000000000ULL);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 1000000000ULL);
 
     auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000000000ULL);
     t.commit(OWNER, k12(&owner, sizeof(owner)));
@@ -101,7 +103,7 @@ TEST(ContractQPQV, OwnerOlderCommitDisplacesAttackerClaim)
 
     auto v = t.getVault(f.vaultId);
     EXPECT_EQ(v.claim.destination, OWNER_DEST);
-    t.ticks(40);                                                  // window anchored to first reveal
+    t.ticks(D0 + 40);                                                  // window anchored to first reveal
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     EXPECT_EQ(getBalance(OWNER_DEST), 1000000000LL);
     EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
@@ -113,13 +115,13 @@ TEST(ContractQPQV, RejectionsAndRefunds)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 50, 10), QPQV_ERR_INSUFFICIENT_FEE);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 5, QPQV_CREATE_FEE), QPQV_ERR_INVALID_PARAMS);
-    EXPECT_EQ(t.create(OWNER, NULL_ID, f.l0, 50, QPQV_CREATE_FEE), QPQV_ERR_INVALID_PARAMS);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE, lockOf(f.cancel0), NULL_ID), QPQV_ERR_INVALID_PARAMS);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0, 10), QPQV_ERR_INSUFFICIENT_FEE);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0 - 1, QPQV_CREATE_FEE), QPQV_ERR_INVALID_PARAMS);   // just under the minimum
+    EXPECT_EQ(t.create(OWNER, NULL_ID, f.l0, D0, QPQV_CREATE_FEE), QPQV_ERR_INVALID_PARAMS);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE, lockOf(f.cancel0), NULL_ID), QPQV_ERR_INVALID_PARAMS);
     EXPECT_EQ(getBalance(OWNER), 10000000000LL);       // all refunded
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 100), QPQV_SUCCESS);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 100), QPQV_ERR_VAULT_EXISTS);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 100), QPQV_SUCCESS);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 100), QPQV_ERR_VAULT_EXISTS);
     EXPECT_EQ(t.deposit(OWNER, id(123, 0, 0, 0), 5000), QPQV_ERR_VAULT_NOT_FOUND);
     EXPECT_EQ(t.deposit(OWNER, f.vaultId, 50000), QPQV_SUCCESS);
     EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 100ULL + 50000 - QPQV_DEPOSIT_FEE);
@@ -139,11 +141,11 @@ TEST(ContractQPQV, CloseVaultPaysEverything)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 700);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 700);
     t.deposit(OWNER, f.vaultId, QPQV_DEPOSIT_FEE + 300);
     auto p = pre(f.vaultId, f.s0, OWNER_DEST, NULL_ID, 1);   // amount ignored on close
     EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_SUCCESS);
-    t.ticks(20);
+    t.ticks(D0 + 20);
     auto o = t.finalize(OWNER, f.vaultId);
     EXPECT_TRUE(o.closed);
     EXPECT_EQ(o.paid, 1000ULL);
@@ -155,7 +157,7 @@ TEST(ContractQPQV, CloseToNullDestinationRejected)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 700);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 700);
     auto p = pre(f.vaultId, f.s0, NULL_ID, NULL_ID, 0);
     EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_ERR_INVALID_PARAMS);
 }
@@ -164,10 +166,10 @@ TEST(ContractQPQV, RotationOnlyChangesLockAndDelay)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 5000);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 5000);
     auto p = pre(f.vaultId, f.s0, NULL_ID, f.l1, 999, 5000000);   // delay above max gets clamped
     EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_SUCCESS);
-    t.ticks(20);
+    t.ticks(D0 + 20);
     auto o = t.finalize(OWNER, f.vaultId);
     EXPECT_EQ(o.paid, 0ULL);
     auto v = t.getVault(f.vaultId);
@@ -187,7 +189,7 @@ TEST(ContractQPQV, GuardianCancelsCoercedWithdrawalAndRestoresOwner)
     t.fund(OWNER, 10000000000LL);
     t.fund(ATTACKER, 10000000LL);
     t.fund(GUARDIAN, 10000000LL);
-    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, 100, QPQV_CREATE_FEE + 1000000000ULL,
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D0 + 100, QPQV_CREATE_FEE + 1000000000ULL,
                        lockOf(f.cancel0), lockOf(f.backup0)), QPQV_SUCCESS);
     EXPECT_TRUE(t.getVault(f.vaultId).hasGuardian);
 
@@ -206,7 +208,7 @@ TEST(ContractQPQV, GuardianCancelsCoercedWithdrawalAndRestoresOwner)
     EXPECT_EQ(v.vault.lock, lockOf(f.backup0));
     EXPECT_EQ(v.vault.cancelCount, 1ULL);
 
-    t.ticks(100);
+    t.ticks(D0 + 100);
     EXPECT_EQ(t.finalize(ATTACKER, f.vaultId).returnCode, QPQV_ERR_NO_CLAIM);
     EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
 
@@ -220,7 +222,7 @@ TEST(ContractQPQV, GuardianCancelsCoercedWithdrawalAndRestoresOwner)
     // Guardian hands the vault back to a fresh owner lock and re-arms itself.
     auto restore = withGuardian(pre(f.vaultId, f.backup0, NULL_ID, f.l1, 0), lockOf(f.cancel1), lockOf(f.backup1));
     EXPECT_EQ(t.commitAndReveal(GUARDIAN, restore), QPQV_SUCCESS);
-    t.ticks(100);
+    t.ticks(D0 + 100);
     EXPECT_EQ(t.finalize(GUARDIAN, f.vaultId).returnCode, QPQV_SUCCESS);
     v = t.getVault(f.vaultId);
     EXPECT_EQ(v.vault.lock, f.l1);
@@ -236,14 +238,14 @@ TEST(ContractQPQV, GuardianCanVetoAttemptToRemoveGuardian)
     t.fund(OWNER, 10000000000LL);
     t.fund(ATTACKER, 10000000LL);
     t.fund(GUARDIAN, 10000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 100, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
+    t.create(OWNER, f.vaultId, f.l0, D0 + 100, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
 
     // Coercer tries to strip the guardian first, planning to withdraw later.
     auto strip = withGuardian(pre(f.vaultId, f.s0, NULL_ID, id(66, 66, 66, 66), 0), NULL_ID, NULL_ID);
     EXPECT_EQ(t.commitAndReveal(ATTACKER, strip), QPQV_SUCCESS);
     EXPECT_TRUE(t.getVault(f.vaultId).hasGuardian);        // not applied before Finalize
     EXPECT_EQ(t.cancel(GUARDIAN, f.vaultId, f.cancel0).returnCode, QPQV_SUCCESS);
-    t.ticks(100);
+    t.ticks(D0 + 100);
     EXPECT_EQ(t.finalize(ATTACKER, f.vaultId).returnCode, QPQV_ERR_NO_CLAIM);
     EXPECT_EQ(t.getVault(f.vaultId).vault.lock, lockOf(f.backup0));
     t.checkInvariant();
@@ -253,10 +255,10 @@ TEST(ContractQPQV, OwnerCanReplaceGuardianWhenUncontested)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 30, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
+    t.create(OWNER, f.vaultId, f.l0, D0 + 30, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
     auto p = withGuardian(pre(f.vaultId, f.s0, NULL_ID, f.l1, 0), lockOf(f.cancel1), lockOf(f.backup1));
     EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_SUCCESS);
-    t.ticks(30);
+    t.ticks(D0 + 30);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     auto v = t.getVault(f.vaultId);
     EXPECT_EQ(v.vault.cancelLock, lockOf(f.cancel1));
@@ -265,7 +267,7 @@ TEST(ContractQPQV, OwnerCanReplaceGuardianWhenUncontested)
     // Half-set guardian pair is ignored, guardian stays as it was.
     auto half = withGuardian(pre(f.vaultId, f.s1, NULL_ID, f.l2, 0), lockOf(f.cancel0), NULL_ID);
     EXPECT_EQ(t.commitAndReveal(OWNER, half), QPQV_SUCCESS);
-    t.ticks(30);
+    t.ticks(D0 + 30);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     v = t.getVault(f.vaultId);
     EXPECT_EQ(v.vault.lock, f.l2);
@@ -279,7 +281,7 @@ TEST(ContractQPQV, PanicCancelWithoutOpenClaim)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(GUARDIAN, 10000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 30, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
+    t.create(OWNER, f.vaultId, f.l0, D0 + 30, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
     auto c = t.cancel(GUARDIAN, f.vaultId, f.cancel0, QPQV_CANCEL_FEE + 5);
     EXPECT_EQ(c.returnCode, QPQV_SUCCESS);
     EXPECT_FALSE(c.claimRemoved);
@@ -324,7 +326,7 @@ TEST(ContractQPQV, EndEpochPrunesCommitsAndSplitsFees)
 {
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 100000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 1000);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 1000);
     id stale(42, 42, 42, 42), fresh(43, 43, 43, 43);
     t.commit(OWNER, stale);
     t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 1);
@@ -355,7 +357,8 @@ TEST(ContractQPQV, QuantumAttackerCanForgeAnyIdentityButNotOpenVault)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(RELAYER, 1000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 50, QPQV_CREATE_FEE + 5000000000ULL, lockOf(f.cancel0), lockOf(f.backup0));
+    t.fund(GUARDIAN, 1000LL);   // the guardian identity exists on chain, so forged calls from it execute
+    t.create(OWNER, f.vaultId, f.l0, D0 + 50, QPQV_CREATE_FEE + 5000000000ULL, lockOf(f.cancel0), lockOf(f.backup0));
     sint64 ownerWallet = getBalance(OWNER);
 
     // 1. QU in a plain wallet is simply gone.
@@ -374,7 +377,7 @@ TEST(ContractQPQV, QuantumAttackerCanForgeAnyIdentityButNotOpenVault)
         EXPECT_EQ(t.reveal(OWNER, p), QPQV_ERR_WRONG_SECRET);
         EXPECT_EQ(t.cancel(GUARDIAN, f.vaultId, guess, 0).returnCode, QPQV_ERR_INSUFFICIENT_FEE);
         EXPECT_EQ(t.cancel(OWNER, f.vaultId, guess).returnCode, QPQV_ERR_WRONG_SECRET);
-        EXPECT_EQ(t.create(OWNER, f.vaultId, guess, 50, QPQV_CREATE_FEE), QPQV_ERR_VAULT_EXISTS);
+        EXPECT_EQ(t.create(OWNER, f.vaultId, guess, D0, QPQV_CREATE_FEE), QPQV_ERR_VAULT_EXISTS);
     }
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_ERR_NO_CLAIM);
     EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 5000000000ULL);
@@ -388,8 +391,8 @@ TEST(ContractQPQV, QuantumAttackerCanForgeAnyIdentityButNotOpenVault)
     EXPECT_EQ(t.commitAndReveal(freshFeeWallet, owner), QPQV_SUCCESS);
     auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, NULL_ID, 5000000000ULL);
     forgeTransfer(freshFeeWallet, OWNER, 20000000);  // steal fees again, sign as owner again
-    EXPECT_EQ(t.commitAndReveal(OWNER, evil), QPQV_ERR_OLDER_CLAIM_EXISTS);
-    t.ticks(50);
+    EXPECT_EQ(t.commitAndReveal(OWNER, evil), QPQV_ERR_COMMIT_AFTER_SEEN);
+    t.ticks(D0 + 50);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     EXPECT_EQ(getBalance(OWNER_DEST), 5000000000LL);
     EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
@@ -404,10 +407,10 @@ TEST(ContractQPQV, QuantumPayoutToPlainIdentityIsStillExposed)
     // are about to spend, or keep value inside vaults.
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 1000000000ULL);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 1000000000ULL);
     auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000000000ULL);
     EXPECT_EQ(t.commitAndReveal(OWNER, p), QPQV_SUCCESS);
-    t.ticks(20);
+    t.ticks(D0 + 20);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
     EXPECT_EQ(getBalance(OWNER_DEST), 1000000000LL);
     forgeTransfer(OWNER_DEST, QUANTUM_LOOT, getBalance(OWNER_DEST));
@@ -419,7 +422,7 @@ TEST(ContractQPQV, CommitDepositGoesBackToCommitterNotRevealer)
     ContractTestingQpqv t; Fixture f;
     t.fund(OWNER, 10000000000LL);
     t.fund(RELAYER, 100000000LL);
-    t.create(OWNER, f.vaultId, f.l0, 20, QPQV_CREATE_FEE + 1000);
+    t.create(OWNER, f.vaultId, f.l0, D0 + 20, QPQV_CREATE_FEE + 1000);
     auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1);
     EXPECT_EQ(t.commit(RELAYER, k12(&p, sizeof(p))), QPQV_SUCCESS);
     t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
@@ -427,5 +430,117 @@ TEST(ContractQPQV, CommitDepositGoesBackToCommitterNotRevealer)
     EXPECT_EQ(t.reveal(OWNER, p), QPQV_SUCCESS);
     EXPECT_EQ(getBalance(RELAYER), 100000000LL - (sint64)QPQV_COMMIT_FEE);
     EXPECT_EQ(getBalance(OWNER), ownerBefore - (sint64)QPQV_REVEAL_FEE);
+    t.checkInvariant();
+}
+
+// ---------------------------------------------------------------- external review findings (PRIMEQUBIC, commit 265daf2)
+
+TEST(ContractQPQV, PayoutToContractItselfKeepsBooksStraight)
+{
+    // Finding 1: destination = the QPQV contract. Must not orphan QU.
+    ContractTestingQpqv t; Fixture f;
+    const uint32 D = QPQV_MIN_DELAY_TICKS;
+    t.fund(OWNER, 10000000000LL);
+    t.fund(RELAYER, 100000000LL);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D, QPQV_CREATE_FEE + 5000000000ULL), QPQV_SUCCESS);
+    auto p = pre(f.vaultId, f.s0, QPQV_ID, f.l1, 2000000000ULL);
+    EXPECT_EQ(t.commitAndReveal(RELAYER, p), QPQV_SUCCESS);
+    t.ticks(D);
+    auto fo = t.finalize(RELAYER, f.vaultId);
+    EXPECT_EQ(fo.returnCode, QPQV_SUCCESS);
+    EXPECT_EQ(fo.paid, 0ULL);                                       // treated as "keep it in the vault"
+    EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 5000000000ULL);
+    EXPECT_EQ(t.getVault(f.vaultId).vault.lock, f.l1);              // lock still rotates
+    t.checkInvariant();
+
+    // Closing to the contract itself is refused (it would strand the balance).
+    auto close = pre(f.vaultId, f.s1, QPQV_ID, NULL_ID, 0);
+    EXPECT_EQ(t.commitAndReveal(RELAYER, close), QPQV_ERR_INVALID_PARAMS);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, FullClaimTableCannotLeakSecret)
+{
+    // Finding 2: the attacker fills EVERY other vault slot and opens a claim on each one
+    // (the old separate claim table could be filled this way). Claims now live inside
+    // their vault, so the owner's correct reveal must still open a claim.
+    ContractTestingQpqv t; Fixture f;
+    const uint32 D = QPQV_MIN_DELAY_TICKS;
+    t.fund(ATTACKER, 1000000000000000LL);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(RELAYER, 100000000LL);
+    EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D, QPQV_CREATE_FEE + 5000000000ULL), QPQV_SUCCESS);
+    const uint64 n = QPQV_MAX_VAULTS - 1;   // every other vault slot; the old claim table had only 65,536 entries
+    for (uint64 i = 0; i < n; i++)
+    {
+        id v(1000 + i, 7, 7, 7), s(2000 + i, 7, 7, 7), s2(3000 + i, 7, 7, 7);
+        t.create(ATTACKER, v, lockOf(s), QPQV_MAX_DELAY_TICKS, QPQV_CREATE_FEE + 1);
+        auto ap = pre(v, s, NULL_ID, lockOf(s2), 0);
+        t.commit(ATTACKER, k12(&ap, sizeof(ap)), 2000000000LL);
+    }
+    t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+    uint64 opened = 0;
+    for (uint64 i = 0; i < n; i++)
+    {
+        id v(1000 + i, 7, 7, 7), s(2000 + i, 7, 7, 7), s2(3000 + i, 7, 7, 7);
+        auto ap = pre(v, s, NULL_ID, lockOf(s2), 0);
+        if (t.reveal(ATTACKER, ap) == QPQV_SUCCESS) opened++;
+    }
+    EXPECT_EQ(opened, n);
+    auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000ULL);
+    EXPECT_EQ(t.commitAndReveal(RELAYER, p), QPQV_SUCCESS);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, EarlyBroadcastRevealCannotBeFrontRun)
+{
+    // Qubic accepts transactions for future ticks (pending pool of about 10 minutes,
+    // 2,666 ticks). A reveal broadcast for a far-off tick is visible long before it lands.
+    // The attacker commits and reveals in between; the window must outlast the horizon
+    // so the owner's older commit still lands in time and takes the claim back.
+    ContractTestingQpqv t; Fixture f;
+    const uint32 D = QPQV_MIN_DELAY_TICKS;
+    const uint32 horizon = 2666;
+    EXPECT_GE(D, horizon + 1);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(ATTACKER, 100000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D, QPQV_CREATE_FEE + 1000000000ULL);
+    auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000000000ULL);
+    t.commit(OWNER, k12(&owner, sizeof(owner)));
+    t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+    // Owner broadcasts the reveal for tick now + horizon; attacker reads the secret at once.
+    auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, id(66, 66, 66, 66), 1000000000ULL);
+    EXPECT_EQ(t.commitAndReveal(ATTACKER, evil), QPQV_SUCCESS);       // attacker claim opens first
+    t.ticks(horizon - QPQV_MIN_COMMIT_AGE_TICKS);
+    EXPECT_EQ(t.finalize(ATTACKER, f.vaultId).returnCode, QPQV_ERR_WINDOW_OPEN);
+    EXPECT_EQ(t.reveal(OWNER, owner), QPQV_SUCCESS);                  // owner reveal finally lands
+    t.ticks(D);
+    EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
+    EXPECT_EQ(getBalance(OWNER_DEST), 1000000000LL);
+    EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, FailedRevealPublishesSecretButFirstSeenRuleBlocksAttacker)
+{
+    // A correct secret that reaches the chain in a FAILED reveal (here: the owner's
+    // commit was never made) is recorded as seen. Commits made after that are useless.
+    ContractTestingQpqv t; Fixture f;
+    const uint32 D = QPQV_MIN_DELAY_TICKS;
+    t.fund(OWNER, 10000000000LL);
+    t.fund(ATTACKER, 100000000LL);
+    t.fund(GUARDIAN, 100000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D, QPQV_CREATE_FEE + 1000000000ULL, lockOf(f.cancel0), lockOf(f.backup0));
+    auto oops = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1);
+    EXPECT_EQ(t.reveal(OWNER, oops), QPQV_ERR_COMMIT_NOT_FOUND);       // wallet bug: no commit
+    EXPECT_GE(t.getVault(f.vaultId).vault.secretSeenTick, 1U);
+    auto evil = pre(f.vaultId, f.s0, ATTACKER_DEST, NULL_ID, 0);
+    EXPECT_EQ(t.commitAndReveal(ATTACKER, evil), QPQV_ERR_COMMIT_AFTER_SEEN);
+    t.ticks(D);
+    EXPECT_EQ(t.finalize(ATTACKER, f.vaultId).returnCode, QPQV_ERR_NO_CLAIM);
+    // Recovery: the guardian moves the vault to its backup lock.
+    EXPECT_EQ(t.cancel(GUARDIAN, f.vaultId, f.cancel0).returnCode, QPQV_SUCCESS);
+    EXPECT_EQ(t.getVault(f.vaultId).vault.secretSeenTick, 0U);
+    EXPECT_EQ(getBalance(ATTACKER_DEST), 0);
     t.checkInvariant();
 }

@@ -28,6 +28,14 @@ static_assert(sizeof(QPQV::CommitPreimage) == 224, "commit preimage layout must 
 
 constexpr uint16 FN_GET_VAULT = 1, FN_GET_COMMIT = 2, FN_COMPUTE = 3, FN_GET_INFO = 4;
 constexpr uint16 PROC_CREATE = 1, PROC_DEPOSIT = 2, PROC_COMMIT = 3, PROC_REVEAL = 4, PROC_FINALIZE = 5, PROC_CANCEL = 6;
+// Returned by the helpers when the harness did not execute the call at all
+// (unknown identity or balance below the invocation reward). Without this an
+// ignored call would read as QPQV_SUCCESS (0) from the zeroed output.
+constexpr uint8 QPQV_TEST_NOT_EXECUTED = 255;
+
+// Base challenge window used by the tests (the contract minimum).
+constexpr uint32 D0 = QPQV_MIN_DELAY_TICKS;
+
 constexpr sint64 COMMIT_COST = QPQV_COMMIT_FEE + QPQV_COMMIT_DEPOSIT_BASE;   // while the table is under 1/8 full
 
 static id k12(const void* data, unsigned int len)
@@ -76,21 +84,21 @@ public:
     {
         QPQV::CreateVault_input in{ vaultId, lock, cancelLock, backupLock, delay };
         QPQV::CreateVault_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_CREATE, in, out, who, reward);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_CREATE, in, out, who, reward)) return QPQV_TEST_NOT_EXECUTED;
         return out.returnCode;
     }
     uint8 deposit(const id& who, const id& vaultId, sint64 reward)
     {
         QPQV::Deposit_input in{ vaultId };
         QPQV::Deposit_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_DEPOSIT, in, out, who, reward);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_DEPOSIT, in, out, who, reward)) return QPQV_TEST_NOT_EXECUTED;
         return out.returnCode;
     }
     uint8 commit(const id& who, const id& h, sint64 reward = COMMIT_COST)
     {
         QPQV::Commit_input in{ h };
         QPQV::Commit_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_COMMIT, in, out, who, reward);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_COMMIT, in, out, who, reward)) return QPQV_TEST_NOT_EXECUTED;
         return out.returnCode;
     }
     uint8 reveal(const id& who, const QPQV::CommitPreimage& p, sint64 reward = QPQV_REVEAL_FEE)
@@ -98,21 +106,21 @@ public:
         QPQV::Reveal_input in{ p.vaultId, p.secret, p.destination, p.nextLock, p.nextCancelLock, p.nextBackupLock,
                                p.amount, p.newDelayTicks, p.guardianAction };
         QPQV::Reveal_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_REVEAL, in, out, who, reward);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_REVEAL, in, out, who, reward)) return QPQV_TEST_NOT_EXECUTED;
         return out.returnCode;
     }
     QPQV::Finalize_output finalize(const id& who, const id& vaultId)
     {
         QPQV::Finalize_input in{ vaultId };
         QPQV::Finalize_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_FINALIZE, in, out, who, 0);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_FINALIZE, in, out, who, 0)) out.returnCode = QPQV_TEST_NOT_EXECUTED;
         return out;
     }
     QPQV::Cancel_output cancel(const id& who, const id& vaultId, const id& cancelSecret, sint64 reward = QPQV_CANCEL_FEE)
     {
         QPQV::Cancel_input in{ vaultId, cancelSecret };
         QPQV::Cancel_output out{};
-        invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_CANCEL, in, out, who, reward);
+        if (!invokeUserProcedure(QPQV_CONTRACT_INDEX, PROC_CANCEL, in, out, who, reward)) out.returnCode = QPQV_TEST_NOT_EXECUTED;
         return out;
     }
     QPQV::GetVault_output getVault(const id& vaultId)

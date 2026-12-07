@@ -6,7 +6,8 @@ A draft Qubic smart contract that keeps QU safe from:
 - **impulsive selling.** Every withdrawal waits through a cooling-off period that the owner chooses.
 - **wrench attacks and stolen seeds.** An optional guardian can veto any withdrawal before it pays out.
 
-> **Status: draft. Not audited, not yet run in the official qubic/core test harness.**
+> **Status: draft v3. Not audited.**
+> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found two bugs, both fixed in v3 (see [External review](#external-review-primequbic)). v3 itself has not yet been through their CI.
 > Fees, delays and table sizes are placeholders for a computor vote.
 
 ---
@@ -39,7 +40,9 @@ Think of the vault as a **safe with a combination lock**, kept on the Qubic netw
 1. **You put QU in the safe.** You also store a "fingerprint" of a secret combination. The fingerprint is a K12 hash, and nobody can work backwards from it to the combination, quantum computer or not.
 2. **To take QU out, you first post a sealed envelope.** The envelope says "I'm going to open the safe and send X QU to Y" in sealed (hashed) form, so nobody can read it yet.
 3. **A few seconds later, you open the envelope.** You reveal the combination along with what was in the envelope. The contract checks that the combination matches and that the envelope was posted first.
-4. **Then there's a waiting period.** If anyone else saw your combination and tries to use it, their envelope is **newer than yours**, and the oldest envelope always wins. So they lose.
+4. **Then there's a waiting period** of at least 3,000 ticks. If anyone else saw your combination and tries to use it, their envelope is **newer than yours**, and the oldest envelope always wins. So they lose. Two extra rules back this up:
+   - **"First seen":** the contract notes the moment your combination first appears on chain, even in a reveal that failed. Envelopes posted after that moment can never be used.
+   - **The minimum wait is longer than Qubic's queue for future transactions** (about 10 minutes, 2,666 ticks). So even if someone spots your reveal while it's still queued, it still lands in time to win.
 5. **After the wait, anyone can press "pay out".** The QU goes where *your* envelope said. Each withdrawal also sets a brand-new combination for next time.
 
 The **guardian** is a second key kept somewhere else: a phone in a drawer, a hardware wallet in a safe, or a trusted person. During the waiting period the guardian can say **"stop"**. That cancels the withdrawal and moves the safe onto the guardian's backup combination. If someone forces you to open the safe, steals your seed, or you panic-sell, the guardian stops it.
@@ -63,6 +66,7 @@ The **guardian** is a second key kept somewhere else: a phone in a drawer, a har
 3. **Send the transactions:** `Commit`, wait until it's confirmed, then `Reveal`, then after the delay `Finalize`. Any identity can pay the fees, so a relayer can do it for the user.
 4. **Follow the safety rules** listed in the contract header. The important ones:
    - only reveal once the commit is confirmed,
+   - send the reveal for the nearest possible tick, never far ahead,
    - never reuse a combination,
    - keep guardian secrets on a different seed from the owner's.
 5. **Guardian app:** watch the vault with `GetVault`. If a claim appears that the owner didn't make, send `Cancel`.
@@ -71,17 +75,48 @@ The **guardian** is a second key kept somewhere else: a phone in a drawer, a har
 
 ---
 
+## External review (PRIMEQUBIC)
+
+On 7 December 2026, PRIMEQUBIC ran v2 (commit `265daf2`) through their CI against qubic/core (pinned commit `24a7042`, MSVC, like Qubic's own CI):
+
+- **`qubic/contract-verify`:** QPQV.h passes.
+- **Official GoogleTest harness:** all files compiled unchanged. 18 of 20 tests passed, including all three fuzzers, with the same numbers as the Linux runs.
+- **The 2 failures were in my test helpers, not the contract.** Real core ignores calls from an identity that isn't in the spectrum, and the Linux mock didn't. The helpers also ignored the `false` that `invokeUserProcedure` returns, and an empty output reads as `QPQV_SUCCESS` (0), so an ignored call counted as a success.
+  - **Fixed:** the mock now ignores those calls like core does, and the helpers return `QPQV_TEST_NOT_EXECUTED` (255) when a call wasn't executed.
+  - The two affected tests were `finalize(ATTACKER…)` in HappyPath and `cancel(GUARDIAN…)` in the quantum test. Both now fund those identities first.
+
+They also found **two contract bugs**, both reproduced in the official harness and here before fixing:
+
+| Finding | What went wrong | Fix in v3 | Test |
+|---|---|---|---|
+| Payout to the contract itself | Destination = the QPQV contract: the vault was debited but the QU never left, so 2 billion QU were left unaccounted for | Paying to the contract itself now means "keep it in the vault" (nothing is paid, the lock still rotates). Closing a vault to the contract itself is refused | `PayoutToContractItselfKeepsBooksStraight` |
+| Full claim table leaks a secret | An attacker could fill the 65,536-entry claim table with claims on its own vaults. The owner's reveal with the **correct** secret was then rejected *after* publishing it, so the attacker could use it later | Each vault now carries its own claim slot, so a vault can never be refused a claim. The separate claim table is gone | `FullClaimTableCannotLeakSecret` |
+
+Their feasibility note (their bypass path #4) also pointed to a **third issue**, which I confirmed in the core source:
+
+| Issue | What went wrong | Fix in v3 | Test |
+|---|---|---|---|
+| Reveals scheduled for future ticks | Core holds about 10 minutes of pending transactions (2,666 ticks at 225 ms per tick), so a reveal can be seen long before it lands. With the old 20-tick minimum delay, an attacker's claim could finish before the owner's reveal arrived | Minimum delay raised to **3,000 ticks**, longer than that queue | `EarlyBroadcastRevealCannotBeFrontRun` |
+
+I also adopted their **"first seen" rule**: the first tick a correct secret for the current lock reaches the chain is recorded, *including in a failed reveal*. Only commits older than that tick can be used for that lock. This closes the whole class of "a failed reveal leaks the secret" bugs, not just the claim-table one. Test: `FailedRevealPublishesSecretButFirstSeenRuleBlocksAttacker`.
+
+Thanks to PRIMEQUBIC for the CI runs and the review. Their own prototype, QSAFE, takes a different route (FourQ authorisation with protected exits); their feasibility note reaches the same conclusion as this project, that K12 commit-reveal is the only realistic post-quantum route inside a contract today.
+
+---
+
 ## Tests run so far
 
-All tests were run on Linux with the mock harness in `harness/`. The mock stands in for qubic/core's `ContractTesting` and QPI. The QPI API it mirrors was checked against the qubic/core sources from December 2026.
+Unless stated otherwise, the results below are for **v3**, run on Linux with the mock harness in `harness/`. The mock stands in for qubic/core's `ContractTesting` and QPI. The QPI API it mirrors was checked against the qubic/core sources from December 2026. It also follows core's rule that calls from identities not in the spectrum are ignored.
 
-### Unit tests: 17, all passing
+The official-harness results for v2 are in [External review](#external-review-primequbic).
+
+### Unit tests: 21, all passing
 
 | Test | What it proves |
 |---|---|
 | CommitHashMatchesOffChainK12 | The contract's commit hash equals a K12 hash computed independently off-chain, so wallets can compute it locally |
 | HappyPathWithdrawAndRotate | Full commit → reveal → wait → finalize: the right amount is paid, the lock rotates, the deposit is refunded, and the old secret is now useless |
-| AttackerWhoLearnsSecretFromRevealCannotWin | An attacker who copies the secret from the owner's reveal is rejected (oldest commit wins) |
+| AttackerWhoLearnsSecretFromRevealCannotWin | An attacker who copies the secret from the owner's reveal is rejected (first-seen rule) |
 | OwnerOlderCommitDisplacesAttackerClaim | The owner's reveal was dropped and the attacker opened a claim first; the owner's older commit takes the claim back and the owner is paid |
 | RejectionsAndRefunds | Bad fees, bad parameters, duplicates, missing vaults, missing commits and missing guardians are all rejected and refunded correctly |
 | CloseVaultPaysEverything | Closing a vault pays out the full balance and removes the vault |
@@ -96,6 +131,10 @@ All tests were run on Linux with the mock harness in `harness/`. The mock stands
 | QuantumAttackerCanForgeAnyIdentityButNotOpenVault | **Simulated quantum attack:** the attacker drains a plain wallet, then signs as the owner and guardian and makes 50 guesses, all rejected. It then races the real owner's withdrawal *while signing as the owner* and still loses |
 | QuantumPayoutToPlainIdentityIsStillExposed | Documents the limit: QU paid out to a plain address can be stolen by a quantum attacker |
 | CommitDepositGoesBackToCommitterNotRevealer | The commit deposit is refunded to whoever committed, not whoever revealed |
+| PayoutToContractItselfKeepsBooksStraight | *(review finding 1)* A payout to the contract itself stays in the vault and the books balance; closing a vault to the contract itself is refused |
+| FullClaimTableCannotLeakSecret | *(review finding 2)* An attacker opens claims on every other vault slot (65,535 vaults); the owner's correct reveal still opens a claim |
+| EarlyBroadcastRevealCannotBeFrontRun | A reveal seen 2,666 ticks before it lands: the attacker's claim opens first, but can't finish before the owner's older commit takes it back |
+| FailedRevealPublishesSecretButFirstSeenRuleBlocksAttacker | A correct secret leaked by a failed reveal is useless to anyone who commits afterwards; the guardian then recovers the vault |
 
 ### Fuzz tests: 3, all passing
 
@@ -107,34 +146,46 @@ All tests were run on Linux with the mock harness in `harness/`. The mock stands
 
 **How the quantum attack is simulated:** no test can run Shor's algorithm on a 256-bit curve. The tests simulate what that algorithm would *give* an attacker instead: the ability to sign as any identity and move any plain balance (`forgeTransfer`, and passing any identity as the caller). The one thing the attacker still can't do is invert K12, which is the only thing the vault relies on.
 
-Fuzz campaigns run:
+Fuzz campaigns run on v3. The fuzzers now move the clock up to 40 ticks per step because of the 3,000-tick minimum window, so each run completes fewer withdrawals than the v2 runs did:
 
 | Run | Seeds × steps | Result |
 |---|---|---|
-| Default (`run_tests.sh`) | 20 × 4,000 per fuzzer | 0 failures. Adversarial: 5,993 honest payouts, 116 attacker claims opened (all vetoed or displaced), 106 guardian cancels, 2,043 dropped reveals, 120 coercions. Quantum: 5,896 payouts, 121 attacker claims, 101 cancels, 118 coercions, 1,512 forged wallet thefts |
-| Deep | 100 × 4,000 per fuzzer | 0 failures. Adversarial: 31,276 honest payouts, 587 attacker claims, 473 guardian cancels, 11,001 dropped reveals, 524 coercions. Quantum: 31,056 payouts, 563 attacker claims, 460 cancels, 541 coercions, 7,803 forged wallet thefts. Random calls: about 356,000 calls |
+| Default (`run_tests.sh`) | 20 × 4,000 per fuzzer | 0 failures. Adversarial: 1,687 honest payouts, 76 attacker claims opened (all vetoed or displaced), 43 guardian cancels, 559 dropped reveals, 46 coercions. Quantum: 1,721 payouts, 96 attacker claims, 60 cancels, 37 coercions, 1,662 forged wallet thefts |
+| Deep | 100 × 4,000 per fuzzer | 0 failures. Adversarial: 8,715 honest payouts, 440 attacker claims, 280 guardian cancels, 2,959 dropped reveals, 224 coercions. Quantum: 8,732 payouts, 432 attacker claims, 284 cancels, 194 coercions, 8,070 forged wallet thefts. Random calls: about 356,000 calls |
 
-### Mutation testing: 33 / 33 caught
+For v2, the default run gave 5,993 honest payouts and the deep run 31,276, with 0 failures. PRIMEQUBIC reproduced the same v2 fuzz numbers in the official harness.
 
-`tools/mutate.py` disables or weakens one safeguard at a time and reruns every test. A safeguard counts as covered only if some test fails without it. All 33 mutations were caught:
+### Mutation testing: 42 / 42 caught
+
+`tools/mutate.py` disables or weakens one safeguard at a time and reruns every test. A safeguard counts as covered only if some test fails without it. All 42 mutations were caught:
 
 - **Oldest commit wins:** rule flipped; rule removed.
+- **First seen (new in v3):**
+  - rule not enforced
+  - not saved when the reveal fails
+  - not reset after finalize
+  - not reset after cancel
+- **Minimum delay (new in v3):** lowered below the pending-transaction horizon.
 - **Reveal:**
   - secret not checked
   - commit not required
   - commit age not checked
   - commit not consumed
   - close-to-nobody allowed
+  - close-to-contract allowed
   - window re-anchored on takeover
   - fee not booked
+  - open-claim count not raised
   - deposit not refunded
   - deposit refunded to the wrong party
 - **Finalize:**
   - wait not enforced
+  - payout to the contract itself
   - payout not capped at the balance
   - lock not rotated
-  - claim not removed
+  - claim not cleared
   - totalLocked not reduced
+  - open-claim count not lowered
   - delay not clamped
   - half-set guardian accepted
   - guardian change ignored
@@ -155,28 +206,31 @@ Fuzz campaigns run:
 - **Epoch end:** expired deposits not forfeited; expired commits not pruned.
 - **Deposit:** fee not booked.
 
-The first full mutation run found **one gap**: refunding the deposit to the revealer instead of the committer went unnoticed. `CommitDepositGoesBackToCommitterNotRevealer` was added to cover it.
+Mutation testing has found two test gaps so far, both now covered:
+
+- **v2:** refunding the deposit to the revealer instead of the committer went unnoticed. `CommitDepositGoesBackToCommitterNotRevealer` was added.
+- **v3:** after the delay increase, three rejection tests still used a delay that is now invalid on its own, so "half-set guardian accepted" went unnoticed. The tests now use valid delays.
 
 ### Other checks
 
 - **Banned-token scan:** none of the tokens that Qubic forbids in contract code (as listed in qpi.h) appear in `contracts/QPQV.h`.
 - **Input sizes:** every procedure input fits under Qubic's 1,024-byte limit. The harness checks this at compile time.
+- **State size:** v3's tables hold about 29 MB (65,536 vaults at 352 bytes each including the key, plus 65,536 commits at 96 bytes). v2 held about 80 MB. This matters because every tick that changes a contract's state pays for hashing the whole state.
 - **Envelope layout:** the commit record is exactly 224 bytes with no hidden padding (checked at compile time). The tests found and fixed an earlier padding bug, where the record had grown from 152 to 160 bytes.
 - **K12:** the harness's K12 matches pycryptodome on the empty-input test vector and on a 152-byte message.
 
 ### Not run yet
 
-- The official `qubic/core` GoogleTest harness. It targets MSVC/UEFI and did not build with Linux clang 18 here. Apply `patches/test_CMakeLists.patch`; the test files are written for that harness too.
-- The official `qubic/contract-verify` checker. It could not be built here because `flex` was missing.
-- An audit.
+- **v3** in the official qubic/core harness and `qubic/contract-verify`. v2 passed both in PRIMEQUBIC's CI, and they offered to run later commits.
+- An audit, and an independent cryptographic review.
 
 ---
 
 ## Run the tests
 
 ```
-./scripts/run_tests.sh                                       # unit + fuzz (about 50 s)
-QPQV_FUZZ_SEEDS=100 ./scripts/run_tests.sh                   # deeper fuzz (about 4 min)
+./scripts/run_tests.sh                                       # unit + fuzz (about 30 s)
+QPQV_FUZZ_SEEDS=100 ./scripts/run_tests.sh                   # deeper fuzz (about 1.5 min)
 ./scripts/run_mutations.sh                                   # mutation testing
 ```
 
@@ -213,6 +267,22 @@ scripts/                       run_tests.sh, run_mutations.sh
 | Function | 4 | GetInfo() | |
 
 Excess invocation reward is refunded.
+
+## Limits: what this contract cannot protect against
+
+These are mostly drawn from PRIMEQUBIC's list of bypass paths:
+
+| Limit | Why |
+|---|---|
+| Changes to the contract itself | Qubic contracts can be patched by the developers, and changed or moved to a `RESET`/`MIGRATE` state by a computor vote (451 votes). The code that guards the funds is only as trustworthy as that process. |
+| Qubic's consensus breaking | Computors sign ticks and votes with FourQ. If those signatures can be forged, the whole network is compromised, contract state included. |
+| The official post-quantum migration | It is not yet known how Qubic will migrate, or what happens to QU held by contracts. Questions for the core team: will contract-held QU be migrated, and how? Will the QPI get a post-quantum signature check? Will the 1,024-byte transaction limit change? |
+| Long, total censorship | If hostile tick leaders keep the owner's reveal out of the chain for the whole window, and a quantum attacker has the owner's FourQ identity, the guardian is the remaining defence. |
+| An empty contract fee reserve | The contract goes dormant (it is not emptied) until someone tops up the reserve. QPQV burns 20% of its fees into the reserve each epoch, and anyone can add more. |
+| Payouts to ordinary addresses | Once QU leaves the vault, it is only as safe as FourQ. |
+| Wallet mistakes | A wallet that reveals without a confirmed commit, or builds a close-to-nobody request, gets its own vault stuck until the guardian recovers it. The first-seen rule stops an attacker using that leaked secret. |
+
+So the protection has a precise scope: the period when individual FourQ keys can be broken but the network has not yet migrated. It does not replace the official migration.
 
 ## Bigger picture
 

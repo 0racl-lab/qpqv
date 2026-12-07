@@ -1,7 +1,7 @@
 using namespace QPI;
 
 // ============================================================================
-// QPQV - QU Post-Quantum Vault (DRAFT v2, not audited)
+// QPQV - QU Post-Quantum Vault (DRAFT v3, not audited)
 //
 // PURPOSE
 //   Holds QU so that it can only be withdrawn by someone who knows a secret
@@ -32,13 +32,24 @@ using namespace QPI;
 //      older commit replaces the claim. An attacker only learns secret_i when
 //      the owner reveals it, so every attacker commit is younger than the
 //      owner commit: oldest commit wins means the owner wins.
+//      Two more rules close the gaps around that:
+//        first seen  - the first tick a correct secret reaches the chain, in a
+//                      successful OR failed reveal, is recorded. Only commits
+//                      older than that tick can be used for this lock.
+//        min delay   - a reveal can be broadcast for a future tick (core keeps
+//                      about 10 minutes, 2666 ticks, of pending transactions),
+//                      so attackers may see it early. delayTicks is at least
+//                      3000 so the owner reveal always lands inside the window
+//                      of any claim built from the early sighting.
 //      During the window the guardian may Cancel (see GUARDIAN).
 //   5. Finalize(vaultId), callable by anyone, after the window: pays
 //      min(amount, balance) to destination, rotates lock to nextLock and
 //      applies any guardian change.
 //      nextLock == NULL_ID closes the vault and pays out the full balance
-//      (destination must then be set). destination == NULL_ID with a real
-//      nextLock only rotates the lock and optionally changes delay or guardian.
+//      (destination must then be a real identity, not NULL_ID and not this
+//      contract). destination == NULL_ID or this contract, with a real
+//      nextLock, pays nothing: it only rotates the lock and optionally changes
+//      delay or guardian.
 //
 // GUARDIAN (wrench attacks, stolen seeds)
 //   cancelLock = K12(cancelSecret) and backupLock = K12(backupSecret) are
@@ -92,8 +103,10 @@ using namespace QPI;
 //     vectors only; calling it sends the secret to a node.
 //   - Never reuse a secret. Each reveal must use a fresh nextLock, and a
 //     guardian replacement must use fresh guardian secrets.
-//   - Never build a commit with nextLock == NULL_ID and destination ==
-//     NULL_ID. Reveal rejects it, and that rejection leaks the secret.
+//   - Never build a commit with nextLock == NULL_ID and a destination of
+//     NULL_ID or this contract. Reveal rejects it; the first-seen rule then
+//     blocks everyone else, but the owner also needs the guardian to recover.
+//   - Broadcast the reveal for the nearest possible tick, never far ahead.
 //   - With guardianAction == 1, set both next guardian locks or neither
 //     (neither = remove guardian). A half-set pair is ignored at Finalize.
 //   - Choose delayTicks long enough for the owner to re-broadcast a dropped
@@ -107,17 +120,25 @@ using namespace QPI;
 // INVARIANT
 //   Contract spectrum balance == sum of vault balances + feePool
 //                                + sum of live commit deposits.
+//
+// REVIEW HISTORY
+//   v3 fixes two findings from the PRIMEQUBIC review of commit 265daf2, both
+//   reproduced in the official qubic/core harness: a payout to this contract
+//   orphaned QU, and a full claim table rejected a correct secret after it was
+//   published. v3 also adds the first-seen rule and the 3000-tick minimum delay.
 // ============================================================================
 
-constexpr uint64 QPQV_MAX_VAULTS = 262144ULL * X_MULTIPLIER;   // 2^18
-constexpr uint64 QPQV_MAX_COMMITS = 262144ULL;                 // 2^18
-constexpr uint64 QPQV_MAX_CLAIMS = 65536ULL;                   // 2^16
+constexpr uint64 QPQV_MAX_VAULTS = 65536ULL * X_MULTIPLIER;    // 2^16; every vault carries its own claim slot
+constexpr uint64 QPQV_MAX_COMMITS = 65536ULL;                  // 2^16
 
 constexpr uint64 QPQV_COMMIT_DOMAIN = 0x5651505156515052ULL;   // tag hashed into every commit (v2)
 
 constexpr uint32 QPQV_MIN_COMMIT_AGE_TICKS = 3;     // commit must be this many ticks older than the reveal
 constexpr uint32 QPQV_COMMIT_EXPIRY_TICKS = 400000; // unrevealed commits older than this are pruned at END_EPOCH
-constexpr uint32 QPQV_MIN_DELAY_TICKS = 20;         // minimum challenge window
+constexpr uint32 QPQV_MIN_DELAY_TICKS = 3000;       // minimum challenge window. Must exceed the pending
+                                                    // transaction horizon (core: 10 minutes at 225 ms per
+                                                    // tick = 2666 ticks), because a reveal broadcast for a
+                                                    // future tick is visible to attackers before it lands.
 constexpr uint32 QPQV_MAX_DELAY_TICKS = 1000000;    // maximum challenge window
 
 constexpr uint64 QPQV_CREATE_FEE = 1000000ULL;
@@ -144,6 +165,7 @@ constexpr uint8 QPQV_ERR_OLDER_CLAIM_EXISTS = 10;
 constexpr uint8 QPQV_ERR_NO_CLAIM = 11;
 constexpr uint8 QPQV_ERR_WINDOW_OPEN = 12;
 constexpr uint8 QPQV_ERR_NO_GUARDIAN = 13;
+constexpr uint8 QPQV_ERR_COMMIT_AFTER_SEEN = 14;
 
 // Log types
 constexpr uint32 QPQV_LOG_CREATED = 1;
@@ -166,18 +188,6 @@ public:
     // ------------------------------------------------------------------
     // Types
     // ------------------------------------------------------------------
-    struct Vault
-    {
-        id lock;                 // K12(current owner secret)
-        id cancelLock;           // K12(guardian cancel secret), NULL_ID = no guardian
-        id backupLock;           // K12(guardian backup secret), lock after a Cancel
-        uint64 balance;
-        uint64 sequence;         // number of completed Finalize calls, helps wallets find secret index
-        uint64 cancelCount;
-        uint32 delayTicks;       // challenge window length
-        uint32 createdTick;
-    };
-
     struct Claim
     {
         id destination;
@@ -189,6 +199,22 @@ public:
         uint64 guardianAction;
         uint32 commitTick;       // tick of the commit backing this claim (lower wins)
         uint32 windowStartTick;  // tick the first claim on this lock was opened, never moves
+    };
+
+    struct Vault
+    {
+        id lock;                 // K12(current owner secret)
+        id cancelLock;           // K12(guardian cancel secret), NULL_ID = no guardian
+        id backupLock;           // K12(guardian backup secret), lock after a Cancel
+        Claim claim;             // the one open claim, valid if hasClaim. Stored in the vault so that a
+                                 // claim slot can never run out (a full separate table leaked secrets)
+        uint64 balance;
+        uint64 sequence;         // number of completed Finalize calls, helps wallets find secret index
+        uint64 cancelCount;
+        uint32 delayTicks;       // challenge window length
+        uint32 createdTick;
+        uint32 secretSeenTick;   // first tick a correct secret for the current lock reached the chain, 0 = never
+        bit hasClaim;
     };
 
     struct CommitInfo
@@ -227,10 +253,10 @@ public:
     {
         HashMap<id, Vault, QPQV_MAX_VAULTS> vaults;
         HashMap<id, CommitInfo, QPQV_MAX_COMMITS> commits;  // commitHash -> commit info
-        HashMap<id, Claim, QPQV_MAX_CLAIMS> claims;         // vaultId -> open claim
 
         uint64 totalLocked;
         uint64 totalCommitDeposits;
+        uint64 openClaims;
         uint64 feePool;
         uint64 totalFeesEarned;
         uint64 totalForfeited;
@@ -267,7 +293,8 @@ public:
         if (output.exists)
         {
             output.hasGuardian = (output.vault.cancelLock != NULL_ID);
-            output.hasClaim = state.get().claims.get(input.vaultId, output.claim);
+            output.hasClaim = output.vault.hasClaim;
+            output.claim = output.vault.claim;
             if (output.hasClaim)
             {
                 output.finalizeTick = output.claim.windowStartTick + output.vault.delayTicks;
@@ -342,7 +369,7 @@ public:
     {
         output.numberOfVaults = state.get().vaults.population();
         output.numberOfCommits = state.get().commits.population();
-        output.numberOfClaims = state.get().claims.population();
+        output.numberOfClaims = state.get().openClaims;
         output.totalLocked = state.get().totalLocked;
         output.totalCommitDeposits = state.get().totalCommitDeposits;
         output.feePool = state.get().feePool;
@@ -593,11 +620,17 @@ public:
     // 4. Reveal: publish the secret and open (or take over) the claim on a vault.
     //    Reward >= QPQV_REVEAL_FEE, excess refunded. The fee is kept even when the
     //    reveal is rejected. On success the commit deposit goes back to its committer.
+    //
+    //    Once the secret has been checked it is public, so every later rejection
+    //    still records the FIRST tick a correct secret for this lock reached the
+    //    chain (secretSeenTick). Only commits older than that tick can ever be
+    //    used for this lock, so a secret leaked by a failed reveal is worthless
+    //    to anyone who did not commit before it became public.
     struct Reveal_input
     {
         id vaultId;
         id secret;
-        id destination;          // NULL_ID allowed: rotate lock without paying out
+        id destination;          // NULL_ID: rotate lock without paying out. Contract itself: kept in vault.
         id nextLock;             // NULL_ID closes the vault and pays the full balance
         id nextCancelLock;
         id nextBackupLock;
@@ -613,13 +646,11 @@ public:
     struct Reveal_locals
     {
         Vault vault;
-        Claim existing;
         Claim claim;
         CommitInfo info;
         CommitPreimage pre;
         Logger logger;
         id commitHash;
-        bit hasExisting;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(Reveal)
@@ -648,14 +679,7 @@ public:
         state.mut().feePool += QPQV_REVEAL_FEE;
         state.mut().totalFeesEarned += QPQV_REVEAL_FEE;
 
-        // Every rejection below happens after the secret is public, so the only
-        // parameter rejected outright is the unrecoverable close-to-nobody case.
-        // Out of range delays and half-set guardian pairs are handled in Finalize.
-        if (input.nextLock == NULL_ID && input.destination == NULL_ID)
-        {
-            output.returnCode = QPQV_ERR_INVALID_PARAMS;
-        }
-        else if (!state.get().vaults.get(input.vaultId, locals.vault))
+        if (!state.get().vaults.get(input.vaultId, locals.vault))
         {
             output.returnCode = QPQV_ERR_VAULT_NOT_FOUND;
         }
@@ -668,42 +692,55 @@ public:
             output.returnCode = QPQV_SUCCESS;
         }
 
-        if (output.returnCode == QPQV_SUCCESS)
+        if (output.returnCode != QPQV_SUCCESS)
         {
-            locals.pre.vaultId = input.vaultId;
-            locals.pre.secret = input.secret;
-            locals.pre.destination = input.destination;
-            locals.pre.nextLock = input.nextLock;
-            locals.pre.nextCancelLock = input.nextCancelLock;
-            locals.pre.nextBackupLock = input.nextBackupLock;
-            locals.pre.amount = input.amount;
-            locals.pre.newDelayTicks = input.newDelayTicks;
-            locals.pre.guardianAction = input.guardianAction;
-            locals.pre.domain = QPQV_COMMIT_DOMAIN;
-            locals.commitHash = qpi.K12(locals.pre);
-
-            if (!state.get().commits.get(locals.commitHash, locals.info))
-            {
-                output.returnCode = QPQV_ERR_COMMIT_NOT_FOUND;
-            }
-            else if (qpi.tick() < locals.info.tick + QPQV_MIN_COMMIT_AGE_TICKS)
-            {
-                output.returnCode = QPQV_ERR_COMMIT_TOO_YOUNG;
-            }
+            locals.logger._type = QPQV_LOG_FAILURE;
+            locals.logger.code = output.returnCode;
+            LOG_INFO(locals.logger);
+            return;
         }
 
-        if (output.returnCode == QPQV_SUCCESS)
+        // The correct secret is now public. Record the first sighting before anything can fail.
+        if (locals.vault.secretSeenTick == 0)
         {
-            locals.hasExisting = state.get().claims.get(input.vaultId, locals.existing);
+            locals.vault.secretSeenTick = qpi.tick();
+            state.mut().vaults.set(input.vaultId, locals.vault);
+        }
+
+        locals.pre.vaultId = input.vaultId;
+        locals.pre.secret = input.secret;
+        locals.pre.destination = input.destination;
+        locals.pre.nextLock = input.nextLock;
+        locals.pre.nextCancelLock = input.nextCancelLock;
+        locals.pre.nextBackupLock = input.nextBackupLock;
+        locals.pre.amount = input.amount;
+        locals.pre.newDelayTicks = input.newDelayTicks;
+        locals.pre.guardianAction = input.guardianAction;
+        locals.pre.domain = QPQV_COMMIT_DOMAIN;
+        locals.commitHash = qpi.K12(locals.pre);
+
+        if (!state.get().commits.get(locals.commitHash, locals.info))
+        {
+            output.returnCode = QPQV_ERR_COMMIT_NOT_FOUND;
+        }
+        else if (locals.info.tick >= locals.vault.secretSeenTick)
+        {
+            // Committed at or after the first public sighting of this secret.
+            output.returnCode = QPQV_ERR_COMMIT_AFTER_SEEN;
+        }
+        else if (qpi.tick() < locals.info.tick + QPQV_MIN_COMMIT_AGE_TICKS)
+        {
+            output.returnCode = QPQV_ERR_COMMIT_TOO_YOUNG;
+        }
+        else if (input.nextLock == NULL_ID && (input.destination == NULL_ID || input.destination == SELF))
+        {
+            // Closing to nobody or to the contract itself would strand the balance.
+            output.returnCode = QPQV_ERR_INVALID_PARAMS;
+        }
+        else if (locals.vault.hasClaim && locals.vault.claim.commitTick <= locals.info.tick)
+        {
             // Oldest commit wins. Ties go to the claim already recorded.
-            if (locals.hasExisting && locals.existing.commitTick <= locals.info.tick)
-            {
-                output.returnCode = QPQV_ERR_OLDER_CLAIM_EXISTS;
-            }
-            else if (!locals.hasExisting && state.get().claims.population() >= QPQV_MAX_CLAIMS)
-            {
-                output.returnCode = QPQV_ERR_CAPACITY;
-            }
+            output.returnCode = QPQV_ERR_OLDER_CLAIM_EXISTS;
         }
 
         if (output.returnCode != QPQV_SUCCESS)
@@ -722,17 +759,21 @@ public:
         locals.claim.newDelayTicks = input.newDelayTicks;
         locals.claim.guardianAction = input.guardianAction;
         locals.claim.commitTick = locals.info.tick;
-        if (locals.hasExisting)
+        if (locals.vault.hasClaim)
         {
             // The challenge window is anchored to the first reveal of this lock.
-            locals.claim.windowStartTick = locals.existing.windowStartTick;
+            locals.claim.windowStartTick = locals.vault.claim.windowStartTick;
+            locals.logger._type = QPQV_LOG_CLAIM_REPLACED;
         }
         else
         {
             locals.claim.windowStartTick = qpi.tick();
+            state.mut().openClaims += 1;
+            locals.logger._type = QPQV_LOG_CLAIM_OPENED;
         }
-
-        state.mut().claims.set(input.vaultId, locals.claim);
+        locals.vault.claim = locals.claim;
+        locals.vault.hasClaim = true;
+        state.mut().vaults.set(input.vaultId, locals.vault);
 
         // Consume the commit and return its deposit to whoever made it.
         state.mut().commits.removeByKey(locals.commitHash);
@@ -744,15 +785,6 @@ public:
         }
 
         output.finalizeTick = locals.claim.windowStartTick + locals.vault.delayTicks;
-
-        if (locals.hasExisting)
-        {
-            locals.logger._type = QPQV_LOG_CLAIM_REPLACED;
-        }
-        else
-        {
-            locals.logger._type = QPQV_LOG_CLAIM_OPENED;
-        }
         locals.logger.code = QPQV_SUCCESS;
         LOG_INFO(locals.logger);
     }
@@ -790,11 +822,11 @@ public:
         {
             output.returnCode = QPQV_ERR_VAULT_NOT_FOUND;
         }
-        else if (!state.get().claims.get(input.vaultId, locals.claim))
+        else if (!locals.vault.hasClaim)
         {
             output.returnCode = QPQV_ERR_NO_CLAIM;
         }
-        else if (qpi.tick() < locals.claim.windowStartTick + locals.vault.delayTicks)
+        else if (qpi.tick() < locals.vault.claim.windowStartTick + locals.vault.delayTicks)
         {
             output.returnCode = QPQV_ERR_WINDOW_OPEN;
         }
@@ -811,15 +843,17 @@ public:
             return;
         }
 
-        // Reveal guarantees: nextLock == NULL_ID implies destination != NULL_ID.
+        locals.claim = locals.vault.claim;
+
+        // Reveal guarantees: nextLock == NULL_ID implies a destination that is neither NULL_ID nor SELF.
         if (locals.claim.nextLock == NULL_ID)
         {
             output.paid = locals.vault.balance;   // closing: everything goes out
             output.closed = true;
         }
-        else if (locals.claim.destination == NULL_ID)
+        else if (locals.claim.destination == NULL_ID || locals.claim.destination == SELF)
         {
-            output.paid = 0;                      // pure lock rotation or settings change
+            output.paid = 0;                      // rotation or settings change; SELF means keep it here
             output.closed = false;
         }
         else
@@ -839,8 +873,7 @@ public:
 
         locals.vault.balance -= output.paid;
         state.mut().totalLocked -= output.paid;
-        state.mut().claims.removeByKey(input.vaultId);
-        state.mut().claims.cleanupIfNeeded();
+        state.mut().openClaims -= 1;
 
         if (output.closed)
         {
@@ -852,6 +885,8 @@ public:
         else
         {
             locals.vault.lock = locals.claim.nextLock;
+            locals.vault.secretSeenTick = 0;
+            locals.vault.hasClaim = false;
             if (locals.claim.newDelayTicks != 0)
             {
                 if (locals.claim.newDelayTicks < QPQV_MIN_DELAY_TICKS)
@@ -951,10 +986,14 @@ public:
         state.mut().feePool += QPQV_CANCEL_FEE;
         state.mut().totalFeesEarned += QPQV_CANCEL_FEE;
 
-        output.claimRemoved = (state.mut().claims.removeByKey(input.vaultId) != NULL_INDEX);
-        state.mut().claims.cleanupIfNeeded();
-
+        output.claimRemoved = locals.vault.hasClaim;
+        if (locals.vault.hasClaim)
+        {
+            state.mut().openClaims -= 1;
+        }
+        locals.vault.hasClaim = false;
         locals.vault.lock = locals.vault.backupLock;
+        locals.vault.secretSeenTick = 0;
         locals.vault.cancelLock = NULL_ID;
         locals.vault.backupLock = NULL_ID;
         locals.vault.cancelCount += 1;

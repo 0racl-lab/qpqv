@@ -58,23 +58,21 @@ public:
         track(who);
     }
 
-    // Books: vault balances, commit deposits, claims and the contract balance agree.
+    // Books: vault balances, commit deposits, open-claim count and the contract balance agree.
     void checkBooks(const char* where)
     {
-        uint64 sumVaults = 0, sumDeposits = 0;
+        uint64 sumVaults = 0, sumDeposits = 0, claimsOpen = 0;
         auto* s = state();
         for (sint64 i = s->vaults.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->vaults.nextElementIndex(i))
         {
             sumVaults += s->vaults.value(i).balance;
+            if (s->vaults.value(i).hasClaim) claimsOpen++;
         }
         for (sint64 i = s->commits.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->commits.nextElementIndex(i))
         {
             sumDeposits += s->commits.value(i).deposit;
         }
-        for (sint64 i = s->claims.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->claims.nextElementIndex(i))
-        {
-            EXPECT_TRUE(s->vaults.contains(s->claims.key(i)));
-        }
+        EXPECT_EQ(claimsOpen, s->openClaims);
         EXPECT_EQ(sumVaults, s->totalLocked);
         EXPECT_EQ(sumDeposits, s->totalCommitDeposits);
         EXPECT_EQ((uint64)getBalance(QPQV_ID), s->totalLocked + s->feePool + s->totalCommitDeposits);
@@ -169,7 +167,7 @@ TEST(ContractQPQVFuzz, FuzzRandomCalls)
             case 0:
                 count(1, t.create(who, t.chance(80) ? vaultIds[t.r(vaultIds.size())] : anyId(false),
                          t.chance(80) ? locks[t.r(locks.size())] : anyId(false),
-                         (uint32)(t.chance(80) ? 20 + t.r(200) : t.rng()),
+                         (uint32)(t.chance(80) ? QPQV_MIN_DELAY_TICKS + t.r(200) : t.rng()),
                          anyReward(QPQV_CREATE_FEE),
                          t.chance(50) ? locks[t.r(locks.size())] : NULL_ID,
                          t.chance(50) ? locks[t.r(locks.size())] : NULL_ID));
@@ -204,7 +202,7 @@ TEST(ContractQPQVFuzz, FuzzRandomCalls)
                 if (t.chance(2)) t.endEpoch();
                 break;
             }
-            t.ticks((uint32)t.r(30));
+            t.ticks((uint32)(t.chance(5) ? QPQV_MIN_DELAY_TICKS + t.r(300) : t.r(30)));
             t.checkBooks("random call");
         }
     }
@@ -482,7 +480,7 @@ static void runAdversarial(bool quantum)
 
         for (uint64 step = 0; step < steps; step++)
         {
-            t.ticks(1 + (uint32)t.r(2));
+            t.ticks(1 + (uint32)t.r(40));
             for (auto& o : owners) ownerStep(o);
             attackerStep();
             for (auto& o : owners) guardianStep(o);
