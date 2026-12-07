@@ -1,0 +1,4 @@
+build/
+*.o
+qpqv_tests
+mt

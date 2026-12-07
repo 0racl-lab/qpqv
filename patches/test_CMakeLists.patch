@@ -1,0 +1,13 @@
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index 9cdcfda..a7e0884 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -34,6 +34,8 @@ add_executable(
+   # contract_qvault.cpp
+   # contract_qx.cpp
+   contract_qpayhub.cpp
++  contract_qpqv.cpp
++  contract_qpqv_fuzz.cpp
+   contract_qraffle.cpp
+   contract_qusino.cpp
+   contract_qtreat.cpp
