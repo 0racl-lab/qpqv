@@ -11,6 +11,27 @@ A draft Qubic smart contract that keeps QU safe from:
 
 ---
 
+## What is "Q-day"?
+
+**Q-day** is the day someone has a computer that can break the public-key cryptography that blockchains use for signatures. Usually that means a quantum computer large enough to run **Shor's algorithm**, which turns a public key into its private key.
+
+Three things make Q-day dangerous:
+
+1. **It won't be announced.** Whoever gets there first has every reason to keep quiet and use it. You can't wait for the news before acting; you have to be protected *before* it happens.
+2. **It hits everyone at once.** Signatures don't get weaker gradually. On Q-day every exposed public key becomes breakable at the same moment.
+3. **On Qubic, every key is exposed.** A Qubic ID *is* the public key, so it's visible from day one. On Q-day an attacker can work out the private key of any address, including computor keys, and sign whatever they like.
+
+**It might not need a quantum computer.** NSA's December 2026 advisory flags 256-bit elliptic curves, and some cryptographers read it as a hint at a *classical* weakness. For Qubic the outcome is the same either way, so this project treats "quantum computer" and "curve break" as one threat.
+
+**What survives Q-day:**
+
+- **Hash functions like K12.** A quantum computer only gives a small speed-up against them.
+- **Your seed.** Your seed becomes your private key through K12, and that step can't be run backwards. An attacker who cracks your private key still doesn't learn your seed.
+
+QPQV is built only on those two things, so it keeps working after Q-day. Moving QU into a vault has to happen **before** Q-day, because nobody will tell you when it has started.
+
+---
+
 ## In plain English: how it works
 
 Think of the vault as a **safe with a combination lock**, kept on the Qubic network.
