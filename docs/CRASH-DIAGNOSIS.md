@@ -67,3 +67,12 @@ The cause counts as confirmed when both of these hold:
 2. the debugger shows a faulting instruction that this ingredient explains.
 
 Until then, the precautions in the README stand: no large containers of `m256i`-aligned structs in tests, and balances at or below `MAX_AMOUNT`.
+
+## Result (run 47969946512)
+
+**Cause: the 10^16 test balance.** It overflows core's `entityCategoryPopulations[48]` statistics array and corrupts the `spectrumDigests` pointer, which `deinitSpectrum` then frees.
+
+- **Step 1:** D0, D3 and D4 crash 5/5; D1, D2 and D5 pass 5/5. So the vector and `getVault` are both cleared.
+- **Step 2:** in all three `cdb` runs, the crash is heap corruption in `ntdll!RtlFreeHeap` ← `deinitSpectrum` (`spectrum.h:565`) ← `~ContractTesting`. The balance explains that faulting point (see the README for the mechanism).
+
+The array layout is inferred from the declaration order, not dumped yet. The mock now fails any test whose balance goes above `MAX_SUPPLY`, and it reproduces the same pattern: D0, D3 and D4 fail; D1, D2 and D5 pass. So when `scripts/run_crashdiag.sh` runs D0, D3 and D4, it is *expected* to report them as failing.

@@ -102,7 +102,7 @@ TEST(ContractQPQVFuzz, FuzzRandomCalls)
     {
         QpqvFuzz t(seed);
         const id people[] = { OWNER, RELAYER, ATTACKER, GUARDIAN, OWNER_DEST, ATTACKER_DEST };
-        for (auto& p : people) t.give(p, 1000000000000000LL);
+        for (auto& p : people) t.give(p, 100000000000000LL);   // 10^14 <= MAX_SUPPLY
 
         // Pools of meaningful values.
         std::vector<id> vaultIds = { id(9, 9, 9, 9), id(10, 10, 10, 10), id(11, 11, 11, 11) };
@@ -271,7 +271,7 @@ static void runAdversarial(bool quantum)
     for (uint64 seed = 1; seed <= seeds; seed++)
     {
         QpqvFuzz t(seed * 7919);
-        const sint64 bank = 1000000000000000LL;
+        const sint64 bank = 100000000000000LL;   // 10^14 <= MAX_SUPPLY
         t.give(OWNER, bank);
         t.give(RELAYER, bank);
         t.give(ATTACKER, bank);

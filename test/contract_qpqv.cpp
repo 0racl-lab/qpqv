@@ -295,7 +295,7 @@ TEST(ContractQPQV, PanicCancelWithoutOpenClaim)
 TEST(ContractQPQV, CommitDepositEscalatesAndForfeitsOnExpiry)
 {
     ContractTestingQpqv t;
-    t.fund(ATTACKER, 1000000000000000LL);
+    t.fund(ATTACKER, 100000000000000LL);   // 10^14 <= MAX_SUPPLY (see test helper rules)
     EXPECT_EQ(t.getInfo().currentCommitDeposit, QPQV_COMMIT_DEPOSIT_BASE);
 
     const uint64 eighth = QPQV_MAX_COMMITS / 8;
@@ -466,7 +466,7 @@ TEST(ContractQPQV, FullClaimTableCannotLeakSecret)
     // their vault, so the owner's correct reveal must still open a claim.
     ContractTestingQpqv t; Fixture f;
     const uint32 D = QPQV_MIN_DELAY_TICKS;
-    t.fund(ATTACKER, 1000000000000000LL);
+    t.fund(ATTACKER, 100000000000000LL);   // 10^14 <= MAX_SUPPLY (see test helper rules)
     t.fund(OWNER, 10000000000LL);
     t.fund(RELAYER, 100000000LL);
     EXPECT_EQ(t.create(OWNER, f.vaultId, f.l0, D, QPQV_CREATE_FEE + 5000000000ULL), QPQV_SUCCESS);

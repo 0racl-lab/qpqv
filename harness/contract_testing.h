@@ -108,13 +108,31 @@ struct MockSystem { uint16 epoch = 0; uint32 tick = 0; };
 inline MockSystem g_mockSystem;
 #define system g_mockSystem
 inline std::map<id, sint64> g_spectrum;
+
+// Core keeps per-balance statistics in entityCategoryPopulations[48], indexed by the highest set
+// bit of each balance (src/spectrum/spectrum.h). It is sized for MAX_SUPPLY (2*10^14 < 2^48), with
+// no runtime check: a balance of 2^48 or more writes past the array. At 10^16 (index 53) that
+// corrupts the spectrumDigests pointer and core's harness crashes when freeing it. The mock
+// therefore fails any test whose balances go above MAX_SUPPLY.
+constexpr sint64 MOCK_MAX_SUPPLY = 200000000000000LL;   // core: ISSUANCE_RATE * 200
+inline int g_balanceLimitFailures = 0;
+static inline void mockCheckBalance(const id& u, sint64 balance)
+{
+    if (balance > MOCK_MAX_SUPPLY)
+    {
+        if (g_balanceLimitFailures++ < 5)
+            printf("  HARNESS ASSERT: balance %lld of (%llu,%llu,%llu,%llu) is above MAX_SUPPLY; core would write past entityCategoryPopulations\n",
+                   (long long)balance, (unsigned long long)u.u64._0, (unsigned long long)u.u64._1,
+                   (unsigned long long)u.u64._2, (unsigned long long)u.u64._3);
+    }
+}
 inline std::vector<id> g_refusingDestinations;   // stands in for contracts that cannot receive (error, not built, destroyed)
 inline sint64 g_dividendsPaid = 0;
-static inline void increaseEnergy(const id& u, sint64 a) { g_spectrum[u] += a; }
+static inline void increaseEnergy(const id& u, sint64 a) { g_spectrum[u] += a; mockCheckBalance(u, g_spectrum[u]); }
 #define QPQV_MOCK_HARNESS 1
 static inline void mockMoveEnergy(const id& from, const id& to, sint64 a)
 {
-    if (a > 0 && g_spectrum[from] >= a) { g_spectrum[from] -= a; g_spectrum[to] += a; }
+    if (a > 0 && g_spectrum[from] >= a) { g_spectrum[from] -= a; g_spectrum[to] += a; mockCheckBalance(to, g_spectrum[to]); }
 }
 static inline long long getBalance(const id& u) { auto it = g_spectrum.find(u); return it == g_spectrum.end() ? 0 : it->second; }
 
@@ -136,7 +154,7 @@ struct QpiContext
         // Core: no transfers to contracts from inside POST_INCOMING_TRANSFER (prevents nested callbacks).
         if (inIncomingTransferCallback && mockIsContractId(dest)) return -1;
         if (amount < 0 || getBalance(self) < amount) return getBalance(self) - amount;
-        g_spectrum[self] -= amount; g_spectrum[dest] += amount; return g_spectrum[self];
+        g_spectrum[self] -= amount; g_spectrum[dest] += amount; mockCheckBalance(dest, g_spectrum[dest]); return g_spectrum[self];
     }
     sint64 burn(sint64 amount, uint32 = 0) const
     {
@@ -241,7 +259,7 @@ protected:
         // Mirror core: an identity that is not in the spectrum, or cannot pay the
         // invocation reward, is ignored and the call is not executed at all.
         if (g_spectrum.find(user) == g_spectrum.end() || amount < 0 || getBalance(user) < amount) return false;
-        g_spectrum[user] -= amount; g_spectrum[cid()] += amount;
+        g_spectrum[user] -= amount; g_spectrum[cid()] += amount; mockCheckBalance(cid(), g_spectrum[cid()]);
         I in = input;
         if (amount > 0)
         {
@@ -300,11 +318,12 @@ int main()
 {
     for (auto& t : testList())
     {
-        int before = g_fail; g_tests++;
+        int before = g_fail + g_harnessAssertFailures + g_balanceLimitFailures; g_tests++;
         t.second();
-        printf("%s %s\n", g_fail == before ? "[  OK  ]" : "[ FAIL ]", t.first);
+        int after = g_fail + g_harnessAssertFailures + g_balanceLimitFailures;
+        printf("%s %s\n", after == before ? "[  OK  ]" : "[ FAIL ]", t.first);
     }
-    g_fail += g_harnessAssertFailures;
+    g_fail += g_harnessAssertFailures + g_balanceLimitFailures;
     printf("%d tests, %d failed checks\n", g_tests, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -278,7 +278,7 @@ Mutation testing has found three test gaps so far, all now covered:
 - **Envelope layout:** the commit record is exactly 224 bytes with no hidden padding (checked at compile time). The tests found and fixed an earlier padding bug, where the record had grown from 152 to 160 bytes.
 - **K12:** the harness's K12 matches pycryptodome on the empty-input test vector and on a 152-byte message.
 
-### Official-harness crash (resolved)
+### Official-harness crash (resolved, cause found)
 
 In PRIMEQUBIC's run 47958219139 (`9d6c9ea`, MSVC), `ReviewF9PinnedCommitsCannotFillCommitTable` stopped with `SEH exception 0xc0000005` (access violation) right after its "commits left" line. It passed in the mock on Linux and macOS.
 
@@ -290,26 +290,35 @@ Commit `e501e39` changed only the test:
 
 In run 47963472900 **all 36 tests passed** in the official harness, every `[F9]` marker printed through "end of test body", and both diagnostic tests passed. The contract was not changed.
 
-**Cause: not confirmed.** Two changes went in together, and neither was tested on its own:
+How it was found: [docs/CRASH-DIAGNOSIS.md](docs/CRASH-DIAGNOSIS.md) describes the diagnostic suite, `ContractQPQVCrashDiag` in `test/contract_qpqv_crashdiag.cpp`. It has six variants, each changing one ingredient, plus a `cdb` run to capture the faulting point.
 
-- **The `std::vector` of 65,536 32-byte-aligned preimages** (about 15 MB, reallocated as it grows). PRIMEQUBIC's guess. But the fuzz tests also use small vectors of `id` and of preimages, and they pass in the official harness, so an aligned container alone doesn't crash. If this was the cause, the size or the reallocation must matter.
-- **The attacker's balance of 10^16 QU**, above core's `MAX_AMOUNT` (10^15). Less likely, because PRIMEQUBIC's own F9 check funds above 10^15 and never crashed.
+**Cause: found (run 47969946512, `b69dec2`).** It was the **10^16 balance in the test**, not the vector, not `getVault`, and not the contract.
 
-**To confirm the cause:** [docs/CRASH-DIAGNOSIS.md](docs/CRASH-DIAGNOSIS.md) describes a diagnostic suite, `ContractQPQVCrashDiag` in `test/contract_qpqv_crashdiag.cpp`, with six variants that each change one ingredient:
+| Variant (each in its own process, `--gtest_repeat=5`, MSVC) | Result |
+|---|---|
+| D0, exact original (vector + 10^16 + `getVault`) | crashes 5 / 5 |
+| D1, vector only | passes 5 / 5 |
+| D2, vector with `reserve()` | passes 5 / 5 |
+| D3, 10^16 balance only | crashes 5 / 5 |
+| D4, original without `getVault` | crashes 5 / 5 |
+| D5, vector with no contract calls | passes 5 / 5 |
 
-- the exact original;
-- the vector only;
-- the vector with `reserve()`, so it never reallocates;
-- the balance only;
-- the original without `getVault`;
-- the vector with no contract calls at all.
+PRIMEQUBIC's own split (run 47968033157) agrees. `cdb` on D0, three runs, gave the same result each time: heap corruption (`c0000374`, then `c0000005`) in `ntdll!RtlFreeHeap`, called from `deinitSpectrum` (`src/spectrum/spectrum.h:565`) during `~ContractTesting`. The crash happens while the fixture is torn down, after the test body has finished.
 
-The doc also gives a `cdb` command that captures the faulting instruction and the stack. The cause counts as confirmed only when the crashing variants point to one ingredient and the faulting instruction explains it. All six variants pass in the mock; they need to be run under MSVC.
+**Mechanism** (PRIMEQUBIC's reading, checked against the core source):
 
-**Precautions for tests that run in the official harness** (until the cause is known):
+- Core keeps balance statistics in `unsigned int entityCategoryPopulations[48]`, indexed by `63 - __lzcnt64(balance)`, the position of the balance's highest bit (`spectrum.h`, lines 27 and 102).
+- The array is sized for `MAX_SUPPLY` = 2×10^14 < 2^48 (a `static_assert` at line 93), and nothing is checked at runtime.
+- 10^16 ≈ 2^53.15 gives index 53, six past the end. In declaration order, indexes 48–51 fall on `dustThresholdBurnAll` and `dustThresholdBurnHalf`, and 52–53 on the `spectrumDigests` pointer. `deinitSpectrum` then frees a corrupted pointer.
+- PRIMEQUBIC's own check used about 4×10^15 (index 51), which only touched `dustThresholdBurnHalf`. That's why it never crashed.
 
-- no large containers of structs that contain `id`/`m256i`; rebuild values on the fly;
-- keep test balances at or below `MAX_AMOUNT`.
+The exact memory layout is inferred from the declaration order, not dumped. Printing `&entityCategoryPopulations[48]` next to `&spectrumDigests` would confirm it.
+
+**This touched QPQV's own tests too.** Three places funded identities with 10^15 (index 49), which writes into `dustThresholdBurnAll`. That's silent, but still out of bounds. All test balances are now at or below `MAX_SUPPLY`.
+
+**Rule for tests that run in the official harness:** keep **every balance at or below `MAX_SUPPLY` (2×10^14)**. `MAX_AMOUNT` (10^15) is *not* a safe bound: any balance from 2^48 (about 2.8×10^14) up writes past the array. The mock now enforces this. It fails any test whose balance goes above `MAX_SUPPLY`, and it reproduces the MSVC pattern exactly: D0, D3 and D4 fail; D1, D2 and D5 pass.
+
+In production this can't happen, because no balance can exceed the total supply. It only matters for tests that create QU out of thin air. A runtime check in core's test harness (for example in `increaseEnergy`) would catch it for every contract's tests, and that could be suggested upstream.
 
 ### Not run yet
 

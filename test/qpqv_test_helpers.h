@@ -1,10 +1,10 @@
 // Shared fixture and helpers for QPQV tests.
 //
 // Rules for tests that must also run in the official qubic/core harness (MSVC):
-//   - no LARGE containers of structs that contain id / m256i (32-byte aligned); rebuild values on
-//     the fly instead (a test that stored 65,536 preimages crashed there; small ones in the fuzzers
-//     pass, and the exact cause is not confirmed);
-//   - keep balances at or below core MAX_AMOUNT (10^15);
+//   - keep EVERY balance at or below MAX_SUPPLY (2 * 10^14). Core sizes entityCategoryPopulations
+//     for MAX_SUPPLY < 2^48 and does not check: from 2^48 up a balance writes past the array, and
+//     at 10^16 it corrupts the spectrumDigests pointer (the crash seen at 9d6c9ea). MAX_AMOUNT
+//     (10^15) is NOT a safe bound. The mock fails any test that goes above MAX_SUPPLY;
 //   - check that a call was executed (helpers return QPQV_TEST_NOT_EXECUTED otherwise) and fund callers;
 //   - run at QPQV's construction epoch (the fixture does this).
 #pragma once
