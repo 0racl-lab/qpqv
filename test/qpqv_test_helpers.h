@@ -13,6 +13,17 @@ static const id QPQV_ID(QPQV_CONTRACT_INDEX, 0, 0, 0);
 
 static const id QUANTUM_LOOT(13, 13, 13, 13);
 
+// Epoch at which QPQV is constructed. Core's notifyContractOfIncomingTransfer asserts the
+// contract is constructed, so the fixture runs at this epoch (as core's own tests do).
+static uint16 qpqvConstructionEpoch()
+{
+#ifdef QPQV_MOCK_HARNESS
+    return QPQV_MOCK_CONSTRUCTION_EPOCH;
+#else
+    return contractDescriptions[QPQV_CONTRACT_INDEX].constructionEpoch;
+#endif
+}
+
 // Quantum attacker capability: forge the FourQ signature of `from` and move its QU.
 // (Shor gives the private key of any public identity; in Qubic the identity IS the public key.)
 static void forgeTransfer(const id& from, const id& to, sint64 amount)
@@ -42,6 +53,7 @@ static id refusingContractDestination()
     return dest;
 #else
     // Official harness: QPUMP is constructed in epoch 238, so it cannot receive before that.
+    // Only Finalize/Commit run while the epoch is moved back; no incoming-transfer notification does.
     system.epoch = 237;
     return id(QPUMP_CONTRACT_INDEX, 0, 0, 0);
 #endif
@@ -53,7 +65,7 @@ static void allowContractDestination(const id& dest)
     (void)dest;
 #else
     (void)dest;
-    system.epoch = 240;
+    system.epoch = qpqvConstructionEpoch();
 #endif
 }
 
@@ -93,7 +105,7 @@ public:
     {
         initEmptySpectrum();
         initEmptyUniverse();
-        system.epoch = 240;
+        system.epoch = qpqvConstructionEpoch();
         system.tick = 1000000;
         INIT_CONTRACT(QPQV);
         callSystemProcedure(QPQV_CONTRACT_INDEX, INITIALIZE);
@@ -163,9 +175,9 @@ public:
         callFunction(QPQV_CONTRACT_INDEX, FN_GET_VAULT, in, out);
         return out;
     }
-    QPQV::GetCommit_output getCommit(const id& h)
+    QPQV::GetCommit_output getCommit(const id& h, const id& vaultId = NULL_ID)
     {
-        QPQV::GetCommit_input in{ h };
+        QPQV::GetCommit_input in{ h, vaultId };
         QPQV::GetCommit_output out{};
         callFunction(QPQV_CONTRACT_INDEX, FN_GET_COMMIT, in, out);
         return out;

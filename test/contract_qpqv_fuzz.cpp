@@ -67,6 +67,7 @@ public:
         {
             sumVaults += s->vaults.value(i).balance;
             if (s->vaults.value(i).hasClaim) claimsOpen++;
+            if (s->vaults.value(i).hasPin) sumDeposits += s->vaults.value(i).pinnedCommit.deposit;
         }
         for (sint64 i = s->commits.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->commits.nextElementIndex(i))
         {

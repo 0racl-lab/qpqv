@@ -264,10 +264,22 @@ protected:
     }
 };
 
+// Placeholder construction epoch, as registered in patches/contract_def.patch.
+constexpr uint16 QPQV_MOCK_CONSTRUCTION_EPOCH = 999;
+inline int g_harnessAssertFailures = 0;
+
 // Same name and meaning as core test/common_def.cpp: run the contract's incoming-transfer callback.
+// Like core, it requires the contract to be constructed at the current epoch.
 static inline void notifyContractOfIncomingTransfer(const id& source, const id& dest, long long amount, unsigned char type)
 {
     if (amount <= 0 || !(dest == id(QPQV_CONTRACT_INDEX, 0, 0, 0))) return;
+    if (system.epoch < QPQV_MOCK_CONSTRUCTION_EPOCH)
+    {
+        printf("  HARNESS ASSERT: notifyContractOfIncomingTransfer before construction epoch (epoch %u < %u)\n",
+               (unsigned)system.epoch, (unsigned)QPQV_MOCK_CONSTRUCTION_EPOCH);
+        g_harnessAssertFailures++;
+        return;
+    }
     QpiContext cb{ dest, dest, 0, true };
     StateHandle<QPQV::StateData> h{ (QPQV::StateData*)contractStates[QPQV_CONTRACT_INDEX] };
     PostIncomingTransfer_input pin{ source, amount, type };
@@ -292,6 +304,7 @@ int main()
         t.second();
         printf("%s %s\n", g_fail == before ? "[  OK  ]" : "[ FAIL ]", t.first);
     }
+    g_fail += g_harnessAssertFailures;
     printf("%d tests, %d failed checks\n", g_tests, g_fail);
     return g_fail ? 1 : 0;
 }

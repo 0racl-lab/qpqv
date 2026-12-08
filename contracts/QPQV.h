@@ -1,7 +1,7 @@
 using namespace QPI;
 
 // ============================================================================
-// QPQV - QU Post-Quantum Vault (DRAFT v3.2, not audited)
+// QPQV - QU Post-Quantum Vault (DRAFT v3.3, not audited)
 //
 // PURPOSE
 //   Holds QU so that it can only be withdrawn by someone who knows a secret
@@ -123,11 +123,15 @@ using namespace QPI;
 //
 // INVARIANT
 //   Contract spectrum balance == sum of vault balances + feePool
-//                                + sum of live commit deposits.
+//                                + sum of live commit deposits (in the shared
+//                                table and in vault pin slots).
 //   Plain transfers sent to the contract address by mistake are returned
 //   (POST_INCOMING_TRANSFER); other unsolicited QU go to the fee pool.
 //
 // REVIEW HISTORY
+//   v3.3 keeps a too-early commit in a pin slot inside its vault (one per
+//   vault, oldest wins, released when the lock changes) instead of pinning
+//   it in the shared commit table, which could otherwise be filled for good.
 //   v3.2 returns plain transfers sent to the contract address by mistake and
 //   books any other unsolicited QU, so they can no longer break the books.
 //   v3.1 checks the result of every payout transfer (a refused transfer leaves
@@ -213,6 +217,13 @@ public:
         uint32 windowStartTick;  // tick the first claim on this lock was opened, never moves
     };
 
+    struct CommitInfo
+    {
+        id committer;            // receives the deposit back when the commit is used or released
+        uint64 deposit;
+        uint32 tick;
+    };
+
     struct Vault
     {
         id lock;                 // K12(current owner secret)
@@ -220,6 +231,9 @@ public:
         id backupLock;           // K12(guardian backup secret), lock after a Cancel
         Claim claim;             // the one open claim, valid if hasClaim. Stored in the vault so that a
                                  // claim slot can never run out (a full separate table leaked secrets)
+        id pinnedCommitHash;     // a commit for the CURRENT lock that was revealed too early, valid if
+        CommitInfo pinnedCommit; // hasPin. Moved out of the shared commit table into its vault, so it is
+                                 // never pruned and pins can never fill the shared table (one per vault)
         uint64 balance;
         uint64 sequence;         // number of completed Finalize calls, helps wallets find secret index
         uint64 cancelCount;
@@ -227,15 +241,7 @@ public:
         uint32 createdTick;
         uint32 secretSeenTick;   // first tick a correct secret for the current lock reached the chain, 0 = never
         bit hasClaim;
-    };
-
-    struct CommitInfo
-    {
-        id committer;            // receives the deposit back on a successful Reveal
-        uint64 deposit;
-        uint32 tick;
-        bit pinned;              // a correct secret was revealed against this commit too early: never
-                                 // pruned, so the owner can still use it after the secret became public
+        bit hasPin;
     };
 
     struct CommitPreimage
@@ -321,16 +327,30 @@ public:
     struct GetCommit_input
     {
         id commitHash;
+        id vaultId;              // optional: also look in this vault pin slot
     };
     struct GetCommit_output
     {
         CommitInfo info;
         bit exists;
+        bit pinned;              // found in the pin slot of vaultId, not in the shared table
+    };
+    struct GetCommit_locals
+    {
+        Vault vault;
     };
 
-    PUBLIC_FUNCTION(GetCommit)
+    PUBLIC_FUNCTION_WITH_LOCALS(GetCommit)
     {
         output.exists = state.get().commits.get(input.commitHash, output.info);
+        output.pinned = false;
+        if (!output.exists && input.vaultId != NULL_ID && state.get().vaults.get(input.vaultId, locals.vault)
+            && locals.vault.hasPin && locals.vault.pinnedCommitHash == input.commitHash)
+        {
+            output.info = locals.vault.pinnedCommit;
+            output.exists = true;
+            output.pinned = true;
+        }
     }
 
     // Test-vector helper. Wallets must hash locally: calling this sends the secret to a node.
@@ -668,9 +688,11 @@ public:
         Vault vault;
         Claim claim;
         CommitInfo info;
+        CommitInfo released;
         CommitPreimage pre;
         Logger logger;
         id commitHash;
+        bit fromPin;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(Reveal)
@@ -739,32 +761,66 @@ public:
         locals.pre.domain = QPQV_COMMIT_DOMAIN;
         locals.commitHash = qpi.K12(locals.pre);
 
-        if (!state.get().commits.get(locals.commitHash, locals.info))
+        // The commit is either in the shared table or pinned in this vault.
+        if (state.get().commits.get(locals.commitHash, locals.info))
+        {
+            locals.fromPin = false;
+        }
+        else if (locals.vault.hasPin && locals.vault.pinnedCommitHash == locals.commitHash)
+        {
+            locals.info = locals.vault.pinnedCommit;
+            locals.fromPin = true;
+        }
+        else
         {
             output.returnCode = QPQV_ERR_COMMIT_NOT_FOUND;
         }
-        else if (locals.info.tick >= locals.vault.secretSeenTick)
+
+        if (output.returnCode == QPQV_SUCCESS)
         {
-            // Committed at or after the first public sighting of this secret.
-            output.returnCode = QPQV_ERR_COMMIT_AFTER_SEEN;
-        }
-        else if (qpi.tick() < locals.info.tick + QPQV_MIN_COMMIT_AGE_TICKS)
-        {
-            // Valid commit, older than the first sighting, revealed too early. Keep it alive:
-            // after the secret is public no newer commit can ever be used for this lock.
-            output.returnCode = QPQV_ERR_COMMIT_TOO_YOUNG;
-            locals.info.pinned = true;
-            state.mut().commits.set(locals.commitHash, locals.info);
-        }
-        else if (input.nextLock == NULL_ID && (input.destination == NULL_ID || input.destination == SELF))
-        {
-            // Closing to nobody or to the contract itself would strand the balance.
-            output.returnCode = QPQV_ERR_INVALID_PARAMS;
-        }
-        else if (locals.vault.hasClaim && locals.vault.claim.commitTick <= locals.info.tick)
-        {
-            // Oldest commit wins. Ties go to the claim already recorded.
-            output.returnCode = QPQV_ERR_OLDER_CLAIM_EXISTS;
+            if (locals.info.tick >= locals.vault.secretSeenTick)
+            {
+                // Committed at or after the first public sighting of this secret.
+                output.returnCode = QPQV_ERR_COMMIT_AFTER_SEEN;
+            }
+            else if (qpi.tick() < locals.info.tick + QPQV_MIN_COMMIT_AGE_TICKS)
+            {
+                // Valid commit, older than the first sighting, revealed too early. After the secret is
+                // public no newer commit can ever be used for this lock, so keep this one alive: move it
+                // out of the shared table into the vault pin slot (one per vault, oldest commit wins).
+                output.returnCode = QPQV_ERR_COMMIT_TOO_YOUNG;
+                if (!locals.fromPin && (!locals.vault.hasPin || locals.info.tick < locals.vault.pinnedCommit.tick))
+                {
+                    if (locals.vault.hasPin)
+                    {
+                        // The younger pinned commit gives way; its deposit goes back to its committer.
+                        locals.released = locals.vault.pinnedCommit;
+                        state.mut().totalCommitDeposits -= locals.released.deposit;
+                        if (locals.released.deposit > 0
+                            && qpi.transfer(locals.released.committer, (sint64)locals.released.deposit) < 0)
+                        {
+                            state.mut().feePool += locals.released.deposit;
+                            state.mut().totalForfeited += locals.released.deposit;
+                        }
+                    }
+                    locals.vault.pinnedCommitHash = locals.commitHash;
+                    locals.vault.pinnedCommit = locals.info;
+                    locals.vault.hasPin = true;
+                    state.mut().vaults.set(input.vaultId, locals.vault);
+                    state.mut().commits.removeByKey(locals.commitHash);   // deposit now held by the pin
+                    state.mut().commits.cleanupIfNeeded();
+                }
+            }
+            else if (input.nextLock == NULL_ID && (input.destination == NULL_ID || input.destination == SELF))
+            {
+                // Closing to nobody or to the contract itself would strand the balance.
+                output.returnCode = QPQV_ERR_INVALID_PARAMS;
+            }
+            else if (locals.vault.hasClaim && locals.vault.claim.commitTick <= locals.info.tick)
+            {
+                // Oldest commit wins. Ties go to the claim already recorded.
+                output.returnCode = QPQV_ERR_OLDER_CLAIM_EXISTS;
+            }
         }
 
         if (output.returnCode != QPQV_SUCCESS)
@@ -797,11 +853,18 @@ public:
         }
         locals.vault.claim = locals.claim;
         locals.vault.hasClaim = true;
+        if (locals.fromPin)
+        {
+            locals.vault.hasPin = false;
+        }
         state.mut().vaults.set(input.vaultId, locals.vault);
 
         // Consume the commit and return its deposit to whoever made it.
-        state.mut().commits.removeByKey(locals.commitHash);
-        state.mut().commits.cleanupIfNeeded();
+        if (!locals.fromPin)
+        {
+            state.mut().commits.removeByKey(locals.commitHash);
+            state.mut().commits.cleanupIfNeeded();
+        }
         state.mut().totalCommitDeposits -= locals.info.deposit;
         if (locals.info.deposit > 0)
         {
@@ -835,6 +898,7 @@ public:
         Vault vault;
         Claim claim;
         Logger logger;
+        CommitInfo released;
         sint64 transferResult;
     };
 
@@ -918,6 +982,20 @@ public:
         state.mut().totalLocked -= output.paid;
         state.mut().openClaims -= 1;
 
+        // The lock changes (or the vault closes): a pin for the old lock is useless, release it.
+        if (locals.vault.hasPin)
+        {
+            locals.released = locals.vault.pinnedCommit;
+            locals.vault.hasPin = false;
+            state.mut().totalCommitDeposits -= locals.released.deposit;
+            if (locals.released.deposit > 0
+                && qpi.transfer(locals.released.committer, (sint64)locals.released.deposit) < 0)
+            {
+                state.mut().feePool += locals.released.deposit;
+                state.mut().totalForfeited += locals.released.deposit;
+            }
+        }
+
         if (output.closed)
         {
             state.mut().vaults.removeByKey(input.vaultId);
@@ -981,6 +1059,7 @@ public:
     struct Cancel_locals
     {
         Vault vault;
+        CommitInfo released;
         Logger logger;
     };
 
@@ -1035,6 +1114,18 @@ public:
             state.mut().openClaims -= 1;
         }
         locals.vault.hasClaim = false;
+        if (locals.vault.hasPin)
+        {
+            locals.released = locals.vault.pinnedCommit;
+            locals.vault.hasPin = false;
+            state.mut().totalCommitDeposits -= locals.released.deposit;
+            if (locals.released.deposit > 0
+                && qpi.transfer(locals.released.committer, (sint64)locals.released.deposit) < 0)
+            {
+                state.mut().feePool += locals.released.deposit;
+                state.mut().totalForfeited += locals.released.deposit;
+            }
+        }
         locals.vault.lock = locals.vault.backupLock;
         locals.vault.secretSeenTick = 0;
         locals.vault.cancelLock = NULL_ID;
@@ -1114,7 +1205,7 @@ public:
         while (locals.index != NULL_INDEX)
         {
             locals.info = state.get().commits.value(locals.index);
-            if (!locals.info.pinned && qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)
+            if (qpi.tick() > locals.info.tick + QPQV_COMMIT_EXPIRY_TICKS)
             {
                 state.mut().commits.removeByIndex(locals.index);
                 state.mut().totalCommitDeposits -= locals.info.deposit;

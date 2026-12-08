@@ -595,7 +595,9 @@ TEST(ContractQPQV, ReviewF2AcceptanceAttackerCannotStealOwnerStillRecovers)
     EXPECT_EQ(t.commit(ATTACKER, k12(&evil, sizeof(evil))), QPQV_SUCCESS);
     t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 2);
     t.endEpoch();
-    EXPECT_TRUE(t.getCommit(h).exists);                                   // pinned, not pruned
+    EXPECT_FALSE(t.getCommit(h).exists);                                  // moved out of the shared table
+    EXPECT_TRUE(t.getCommit(h, f.vaultId).exists);                        // ...into the vault pin slot
+    EXPECT_TRUE(t.getCommit(h, f.vaultId).pinned);
     EXPECT_FALSE(t.getCommit(k12(&evil, sizeof(evil))).exists);           // attacker commit pruned
     EXPECT_EQ(t.reveal(ATTACKER, evil), QPQV_ERR_COMMIT_NOT_FOUND);
     auto evil2 = pre(f.vaultId, f.s0, ATTACKER_DEST, id(67, 67, 67, 67), 5000000000ULL);
@@ -716,5 +718,115 @@ TEST(ContractQPQV, ProcedureRewardsAreNotCountedTwice)
     EXPECT_EQ(t.state()->totalUnsolicitedIncome, 0ULL);
     EXPECT_EQ(t.state()->totalReturnedTransfers, 0ULL);
     EXPECT_EQ(t.getVault(f.vaultId).vault.balance, 12000ULL);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, ReviewF9PinnedCommitsCannotFillCommitTable)
+{
+    // Review F9 acceptance: an attacker uses the secret of HIS OWN vault to get commits
+    // pinned (revealed one tick too early) and tries to fill the shared commit table for good.
+    // After commit expiry the table must have room again, every owner must still be able to
+    // commit and withdraw, and the F2 acceptance test must still pass.
+    ContractTestingQpqv t; Fixture f;
+    t.fund(ATTACKER, 10000000000000000LL);
+    t.fund(OWNER, 10000000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL);
+    const id attackerVault(77, 77, 77, 77), attackerSecret(78, 78, 78, 78);
+    EXPECT_EQ(t.create(ATTACKER, attackerVault, lockOf(attackerSecret), D0, QPQV_CREATE_FEE + 1), QPQV_SUCCESS);
+
+    std::vector<QPQV::CommitPreimage> spam;
+    for (uint64 i = 0; i < QPQV_MAX_COMMITS; i++)
+    {
+        auto p = pre(attackerVault, attackerSecret, ATTACKER_DEST, id(i, 9, 9, 9), i);
+        if (t.commit(ATTACKER, k12(&p, sizeof(p)), (sint64)(QPQV_COMMIT_FEE + t.getInfo().currentCommitDeposit)) == QPQV_SUCCESS)
+            spam.push_back(p);
+    }
+    EXPECT_EQ(t.getInfo().numberOfCommits, QPQV_MAX_COMMITS);
+    t.ticks(1);
+    for (auto& p : spam) t.reveal(ATTACKER, p);                           // every one too early
+    t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 2);
+    t.endEpoch();
+    EXPECT_GE(QPQV_MAX_COMMITS - t.getInfo().numberOfCommits, 1ULL);      // the table has room again
+    printf("    commits left after expiry: %llu / %llu\n", (unsigned long long)t.getInfo().numberOfCommits, (unsigned long long)QPQV_MAX_COMMITS);
+    EXPECT_TRUE(t.getVault(attackerVault).vault.hasPin);                  // at most one pin, in his own vault
+
+    auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 5000000000ULL);
+    EXPECT_EQ(t.commitAndReveal(OWNER, owner), QPQV_SUCCESS);             // owners can still commit
+    t.ticks(D0);
+    EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);     // ...and withdraw
+    EXPECT_EQ(getBalance(OWNER_DEST), 5000000000LL);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, PinSlotKeepsOldestCommitAndIsReleasedOnLockChange)
+{
+    ContractTestingQpqv t; Fixture f;
+    const id early(30, 30, 30, 30), late(31, 31, 31, 31);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(early, 100000000LL);
+    t.fund(late, 100000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL);
+    auto a = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1000);
+    auto b = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 2000);
+    id ha = k12(&a, sizeof(a)), hb = k12(&b, sizeof(b));
+    EXPECT_EQ(t.commit(early, ha), QPQV_SUCCESS);                 // older commit
+    t.ticks(1);
+    EXPECT_EQ(t.commit(late, hb), QPQV_SUCCESS);                  // younger commit
+    t.ticks(1);   // a commit from the very tick the secret is first seen counts as "after seen"
+    // Younger one revealed too early first: it takes the empty pin slot.
+    EXPECT_EQ(t.reveal(OWNER, b), QPQV_ERR_COMMIT_TOO_YOUNG);
+    EXPECT_TRUE(t.getCommit(hb, f.vaultId).pinned);
+    // Older one revealed too early: it takes the slot, the younger pin's deposit goes back.
+    sint64 lateBefore = getBalance(late);
+    EXPECT_EQ(t.reveal(OWNER, a), QPQV_ERR_COMMIT_TOO_YOUNG);
+    EXPECT_TRUE(t.getCommit(ha, f.vaultId).pinned);
+    EXPECT_FALSE(t.getCommit(hb, f.vaultId).exists);
+    EXPECT_EQ(getBalance(late), lateBefore + (sint64)QPQV_COMMIT_DEPOSIT_BASE);
+    t.checkInvariant();
+    // The pinned commit can still be used once old enough; its deposit goes back to its committer.
+    t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+    sint64 earlyBefore = getBalance(early);
+    EXPECT_EQ(t.reveal(OWNER, a), QPQV_SUCCESS);
+    EXPECT_EQ(getBalance(early), earlyBefore + (sint64)QPQV_COMMIT_DEPOSIT_BASE);
+    EXPECT_FALSE(t.getVault(f.vaultId).vault.hasPin);
+    t.checkInvariant();
+
+    // A pin that is never used is released when the lock changes (here: by Finalize).
+    t.ticks(D0);
+    EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
+    auto c = pre(f.vaultId, f.s1, OWNER_DEST, f.l2, 1);
+    auto d = pre(f.vaultId, f.s1, OWNER_DEST, f.l2, 2);
+    t.commit(early, k12(&c, sizeof(c)));
+    t.commit(early, k12(&d, sizeof(d)));
+    t.ticks(1);
+    EXPECT_EQ(t.reveal(OWNER, c), QPQV_ERR_COMMIT_TOO_YOUNG);     // c pinned
+    t.ticks(QPQV_MIN_COMMIT_AGE_TICKS);
+    EXPECT_EQ(t.reveal(OWNER, d), QPQV_SUCCESS);                  // d used; c stays pinned for this lock
+    EXPECT_TRUE(t.getVault(f.vaultId).vault.hasPin);
+    t.ticks(D0);
+    earlyBefore = getBalance(early);
+    EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);
+    EXPECT_FALSE(t.getVault(f.vaultId).vault.hasPin);
+    EXPECT_EQ(getBalance(early), earlyBefore + (sint64)QPQV_COMMIT_DEPOSIT_BASE);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, CancelReleasesPin)
+{
+    ContractTestingQpqv t; Fixture f;
+    const id committer(32, 32, 32, 32);
+    t.fund(OWNER, 10000000000LL);
+    t.fund(GUARDIAN, 100000000LL);
+    t.fund(committer, 100000000LL);
+    t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 1000, lockOf(f.cancel0), lockOf(f.backup0));
+    auto p = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 1);
+    t.commit(committer, k12(&p, sizeof(p)));
+    t.ticks(1);
+    EXPECT_EQ(t.reveal(OWNER, p), QPQV_ERR_COMMIT_TOO_YOUNG);
+    EXPECT_TRUE(t.getVault(f.vaultId).vault.hasPin);
+    sint64 before = getBalance(committer);
+    EXPECT_EQ(t.cancel(GUARDIAN, f.vaultId, f.cancel0).returnCode, QPQV_SUCCESS);
+    EXPECT_FALSE(t.getVault(f.vaultId).vault.hasPin);
+    EXPECT_EQ(getBalance(committer), before + (sint64)QPQV_COMMIT_DEPOSIT_BASE);
     t.checkInvariant();
 }
