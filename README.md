@@ -9,7 +9,7 @@ A draft Qubic smart contract **designed** to keep QU safe from:
 > Using K12 does not by itself make an authorisation protocol secure. This project does **not** claim to be "quantum-safe": the protocol still needs its own analysis and an independent cryptographic review.
 
 > **Status: draft v3.3. Not audited.**
-> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). v3.2 then passed `contract-verify` and 29 of 31 tests in the official harness; the 2 failures were in the test setup and are fixed in v3.3. v3.3 itself has not been through their CI yet.
+> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). v3.2 then passed `contract-verify` and 29 of 31 tests in the official harness; the 2 failures were in the test setup and are fixed in v3.3. v3.3 (`9d6c9ea`) passed `contract-verify` and **33 of 34** tests in the official harness. The remaining one crashes there, but not in the mock, and is under investigation (see [Open: official-harness crash](#open-official-harness-crash)).
 > Fees, delays and table sizes are placeholders for a computor vote.
 
 ---
@@ -108,6 +108,7 @@ Their findings, and what changed:
 | F7 | Unsourced NSA claim | **Fixed:** the Q-day section now links the NSA press release, the advisory PDF and the reporting on Valsorda's reading | — |
 | F8 | `Cancel` lets the guardian withdraw everything later, which gives a third party decision power over the funds | **Documented** in [Guardian powers](#guardian-powers). The design is open | — |
 | F9 | Reported privately on v3.2; details are left out here until PRIMEQUBIC agrees to publish them. It could block commits for everyone (a freeze, not a theft) | **Fixed (v3.3).** A commit revealed too early is no longer pinned inside the shared commit table. It moves into a pin slot inside its own vault: one per vault, the oldest commit wins, and it's released (deposit returned) when the lock changes. `GetCommit` takes an optional vault ID so wallets can see a pinned commit. Acceptance as they set it: the table can't be filled for good, every owner can still commit and withdraw, and the F2 acceptance test still passes | `ReviewF9PinnedCommitsCannotFillCommitTable`, `PinSlotKeepsOldestCommitAndIsReleasedOnLockChange`, `CancelReleasesPin` |
+| F9 residual | Before expiry, an attacker can still fill the shared commit table **temporarily**, for up to `QPQV_COMMIT_EXPIRY_TICKS` (400,000 ticks). During that time nobody can commit, so nobody can withdraw. Not a theft: a costly, temporary freeze, at about 2.09 trillion QU of forfeited deposits per round | **Documented** in Limits. Table size, expiry and the deposit curve are parameters for the vote | — |
 | F10 | The vault table is shared and capped at 65,536 × `X_MULTIPLIER`. Filling it costs about 65.5 billion QU in creation fees, and then nobody can create a new vault | **Documented** in Limits. Existing vaults aren't affected. Table size and creation fee are parameters for the vote | — |
 
 **F2 in detail** (reproduced by PRIMEQUBIC in both harnesses on `265daf2`). The attacker filled all 65,536 slots of the old shared claim table with claims on his own guarded vaults, at the maximum delay, so he could free a slot at any moment with `Cancel`. Then:
@@ -139,7 +140,7 @@ Unless stated otherwise, the results below are for **v3**, run on Linux with the
 
 The official-harness results for v2 are in [External review](#external-review-primequbic).
 
-### Unit tests: 31, all passing
+### Unit tests: 33, all passing in the mock
 
 | Test | What it proves |
 |---|---|
@@ -171,7 +172,9 @@ The official-harness results for v2 are in [External review](#external-review-pr
 | PlainTransferByMistakeIsSentBack | QU sent straight to the contract address come back to the sender in full; no vault is touched |
 | UnsolicitedQuFromContractsAreBookedNotLost | QU from another contract (a transfer, a donation, or a plain transfer that can't be returned) go to the fee pool; the books stay exact |
 | ProcedureRewardsAreNotCountedTwice | Invocation rewards, which also pass through the incoming-transfer callback, are booked once, by the procedure |
-| ReviewF9PinnedCommitsCannotFillCommitTable | *(review F9)* After an attempt to fill the commit table with pinned commits, the table has room again after expiry, and an owner still commits and withdraws |
+| ReviewF9PinnedCommitsCannotFillCommitTable | *(review F9)* After an attempt to fill the commit table with pinned commits, the table has room again after expiry, and an owner still commits and withdraws. Prints flushed step markers. **Crashes in the official harness on v3.3** (see below) |
+| DiagGetVaultOnPinnedVaultAfterEndEpochSmall | *(diagnostic)* The same steps with 3 commits instead of 65,536: shows whether scale matters for the crash |
+| DiagGetVaultOnPinnedVaultWithoutEndEpoch | *(diagnostic)* The full-size attack without `END_EPOCH`: shows whether `END_EPOCH` on a full table matters |
 | PinSlotKeepsOldestCommitAndIsReleasedOnLockChange | The oldest too-early commit keeps the vault's pin slot (a displaced one gets its deposit back), a pinned commit can still be used, and an unused pin is released, with its deposit, when the lock changes |
 | CancelReleasesPin | A guardian `Cancel` releases the pin and returns its deposit |
 
@@ -275,6 +278,20 @@ Mutation testing has found three test gaps so far, all now covered:
 - **Envelope layout:** the commit record is exactly 224 bytes with no hidden padding (checked at compile time). The tests found and fixed an earlier padding bug, where the record had grown from 152 to 160 bytes.
 - **K12:** the harness's K12 matches pycryptodome on the empty-input test vector and on a 152-byte message.
 
+### Open: official-harness crash
+
+In PRIMEQUBIC's run 47958219139 (v3.3, MSVC), `ReviewF9PinnedCommitsCannotFillCommitTable` printed `commits left after expiry: 0 / 65536`. It then stopped with `SEH exception 0xc0000005` (access violation). The same test passes in the mock on Linux and macOS, and PRIMEQUBIC's own F9 check (the same attack, without calling `getVault` on the attacker's vault) passes in the official harness.
+
+Not yet known: whether the cause is in the contract, in the test, or in the harness. An access violation is a different category from a failed check, so this stays open until it is explained. What was checked or changed so far:
+
+- **Ruled out by reading core:** core's `HashMap::removeByIndex` doesn't reorganise the table, so deleting entries during the `END_EPOCH` loop is safe. The cleanup scratchpad is sized to the whole spectrum, so it's larger than QPQV's tables. The test build is C++20, so aligned allocation is available.
+- **A hypothesis to check:** if the contract were in an error state, core's `callFunction` would copy from an unset output buffer and crash in exactly this way. Against it: `getInfo` returned normally just before the crash.
+- **Changed for the next run:**
+  - The test no longer keeps 65,536 preimages in a `std::vector`; it rebuilds them from the index.
+  - It funds the attacker with 10^13 QU instead of 10^16, which was above core's `MAX_AMOUNT` of 10^15.
+  - It prints a flushed marker before each step.
+  - Two diagnostic tests split the remaining causes: scale, and `END_EPOCH`.
+
 ### Not run yet
 
 - **v3.3** in the official qubic/core harness and `qubic/contract-verify`. v2 passed both in PRIMEQUBIC's CI, and they offered to run later commits. `RefusedPayoutLeavesVaultAndClaimUntouched` uses a different refusing destination in the official harness (QPUMP before its construction epoch), and that branch hasn't been compiled there yet.
@@ -361,6 +378,7 @@ These are mostly drawn from PRIMEQUBIC's list of bypass paths:
 | An empty contract fee reserve | The contract goes dormant (it is not emptied) until someone tops up the reserve. QPQV burns 20% of its fees into the reserve each epoch, and anyone can add more. |
 | Payouts to ordinary addresses | Once QU leaves the vault, it is only as safe as FourQ. |
 | An owner who goes silent | A reveal that is broadcast but never executed exposes the secret off-chain. If nobody rebroadcasts it during the window, an attacker's claim can complete on a vault without a guardian. Wallets and watchtowers must keep rebroadcasting it. |
+| A temporarily full commit table | Commits are blinded, so they can't be limited per vault. An attacker can fill the shared commit table until the entries expire (400,000 ticks). Nobody can commit or withdraw meanwhile. Each round forfeits about 2.09 trillion QU of deposits at current parameters (review F9 residual). |
 | A full vault table | The vault table holds 65,536 × `X_MULTIPLIER` vaults. Filling it costs about 65.5 billion QU in creation fees. After that, nobody can create a new vault, though existing vaults keep working. Table size and creation fee are parameters for the vote (review F10). |
 | Wallet mistakes | A wallet that reveals without a confirmed commit, or builds a close-to-nobody request, gets its own vault stuck until the guardian recovers it. The first-seen rule stops an attacker using that leaked secret. |
 

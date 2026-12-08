@@ -721,6 +721,36 @@ TEST(ContractQPQV, ProcedureRewardsAreNotCountedTwice)
     t.checkInvariant();
 }
 
+// F9 attack, shared by the F9 tests below. Preimages are rebuilt from the index instead of
+// being stored, so no container of 32-byte-aligned structs is involved.
+static QPQV::CommitPreimage f9Spam(const id& v, const id& secret, uint64 i)
+{
+    return pre(v, secret, ATTACKER_DEST, id(i, 9, 9, 9), i);
+}
+static uint64 f9Attack(ContractTestingQpqv& t, const id& v, const id& secret, uint64 n)
+{
+    uint64 made = 0;
+    for (uint64 i = 0; i < n; i++)
+    {
+        auto p = f9Spam(v, secret, i);
+        if (t.commit(ATTACKER, k12(&p, sizeof(p)), (sint64)(QPQV_COMMIT_FEE + t.getInfo().currentCommitDeposit)) == QPQV_SUCCESS)
+            made++;
+    }
+    t.ticks(1);
+    for (uint64 i = 0; i < n; i++)
+    {
+        auto p = f9Spam(v, secret, i);
+        t.reveal(ATTACKER, p);                                            // every one too early
+    }
+    return made;
+}
+// Progress markers, flushed, so a crash in the official harness shows the last step reached.
+static void f9Step(const char* what)
+{
+    printf("    [F9] %s\n", what);
+    fflush(stdout);
+}
+
 TEST(ContractQPQV, ReviewF9PinnedCommitsCannotFillCommitTable)
 {
     // Review F9 acceptance: an attacker uses the secret of HIS OWN vault to get commits
@@ -728,33 +758,69 @@ TEST(ContractQPQV, ReviewF9PinnedCommitsCannotFillCommitTable)
     // After commit expiry the table must have room again, every owner must still be able to
     // commit and withdraw, and the F2 acceptance test must still pass.
     ContractTestingQpqv t; Fixture f;
-    t.fund(ATTACKER, 10000000000000000LL);
+    t.fund(ATTACKER, 10000000000000LL);   // 10^13: enough for the attack, below core MAX_AMOUNT (10^15)
     t.fund(OWNER, 10000000000LL);
     t.create(OWNER, f.vaultId, f.l0, D0, QPQV_CREATE_FEE + 5000000000ULL);
     const id attackerVault(77, 77, 77, 77), attackerSecret(78, 78, 78, 78);
     EXPECT_EQ(t.create(ATTACKER, attackerVault, lockOf(attackerSecret), D0, QPQV_CREATE_FEE + 1), QPQV_SUCCESS);
 
-    std::vector<QPQV::CommitPreimage> spam;
-    for (uint64 i = 0; i < QPQV_MAX_COMMITS; i++)
-    {
-        auto p = pre(attackerVault, attackerSecret, ATTACKER_DEST, id(i, 9, 9, 9), i);
-        if (t.commit(ATTACKER, k12(&p, sizeof(p)), (sint64)(QPQV_COMMIT_FEE + t.getInfo().currentCommitDeposit)) == QPQV_SUCCESS)
-            spam.push_back(p);
-    }
-    EXPECT_EQ(t.getInfo().numberOfCommits, QPQV_MAX_COMMITS);
-    t.ticks(1);
-    for (auto& p : spam) t.reveal(ATTACKER, p);                           // every one too early
+    f9Step("attack: commit and reveal-too-early x 65536");
+    EXPECT_EQ(f9Attack(t, attackerVault, attackerSecret, QPQV_MAX_COMMITS), QPQV_MAX_COMMITS);
+    f9Step("advance past expiry, END_EPOCH");
     t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 2);
     t.endEpoch();
+    f9Step("getInfo");
     EXPECT_GE(QPQV_MAX_COMMITS - t.getInfo().numberOfCommits, 1ULL);      // the table has room again
     printf("    commits left after expiry: %llu / %llu\n", (unsigned long long)t.getInfo().numberOfCommits, (unsigned long long)QPQV_MAX_COMMITS);
-    EXPECT_TRUE(t.getVault(attackerVault).vault.hasPin);                  // at most one pin, in his own vault
 
+    f9Step("getVault(owner vault)");
+    EXPECT_TRUE(t.getVault(f.vaultId).exists);
+    f9Step("getVault(attacker vault, holds a pin)");
+    EXPECT_TRUE(t.getVault(attackerVault).vault.hasPin);                  // at most one pin, in his own vault
+    f9Step("owner commit and reveal");
     auto owner = pre(f.vaultId, f.s0, OWNER_DEST, f.l1, 5000000000ULL);
     EXPECT_EQ(t.commitAndReveal(OWNER, owner), QPQV_SUCCESS);             // owners can still commit
+    f9Step("owner finalize");
     t.ticks(D0);
     EXPECT_EQ(t.finalize(OWNER, f.vaultId).returnCode, QPQV_SUCCESS);     // ...and withdraw
     EXPECT_EQ(getBalance(OWNER_DEST), 5000000000LL);
+    t.checkInvariant();
+    f9Step("end of test body");
+}
+
+TEST(ContractQPQV, DiagGetVaultOnPinnedVaultAfterEndEpochSmall)
+{
+    // Diagnostic for the official-harness crash: same steps as the F9 test, with 3 commits
+    // instead of 65,536. If this passes and the F9 test crashes, scale matters.
+    ContractTestingQpqv t;
+    t.fund(ATTACKER, 1000000000000LL);
+    const id attackerVault(77, 77, 77, 77), attackerSecret(78, 78, 78, 78);
+    EXPECT_EQ(t.create(ATTACKER, attackerVault, lockOf(attackerSecret), D0, QPQV_CREATE_FEE + 1), QPQV_SUCCESS);
+    EXPECT_EQ(f9Attack(t, attackerVault, attackerSecret, 3), 3ULL);
+    t.ticks(QPQV_COMMIT_EXPIRY_TICKS + 2);
+    t.endEpoch();
+    f9Step("small: getVault(attacker vault, holds a pin) after END_EPOCH");
+    auto v = t.getVault(attackerVault);
+    EXPECT_TRUE(v.exists);
+    EXPECT_TRUE(v.vault.hasPin);
+    EXPECT_EQ(t.getInfo().numberOfCommits, 0ULL);
+    t.checkInvariant();
+}
+
+TEST(ContractQPQV, DiagGetVaultOnPinnedVaultWithoutEndEpoch)
+{
+    // Diagnostic: full-size attack, but no END_EPOCH. If this passes and the F9 test crashes,
+    // END_EPOCH on a full table matters.
+    ContractTestingQpqv t;
+    t.fund(ATTACKER, 10000000000000LL);   // 10^13: enough for the attack, below core MAX_AMOUNT (10^15)
+    const id attackerVault(77, 77, 77, 77), attackerSecret(78, 78, 78, 78);
+    EXPECT_EQ(t.create(ATTACKER, attackerVault, lockOf(attackerSecret), D0, QPQV_CREATE_FEE + 1), QPQV_SUCCESS);
+    EXPECT_EQ(f9Attack(t, attackerVault, attackerSecret, QPQV_MAX_COMMITS), QPQV_MAX_COMMITS);
+    f9Step("no END_EPOCH: getVault(attacker vault, holds a pin)");
+    auto v = t.getVault(attackerVault);
+    EXPECT_TRUE(v.exists);
+    EXPECT_TRUE(v.vault.hasPin);
+    EXPECT_EQ(t.getInfo().numberOfCommits, QPQV_MAX_COMMITS - 1);         // one commit moved into the pin
     t.checkInvariant();
 }
 
