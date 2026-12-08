@@ -295,6 +295,17 @@ In run 47963472900 **all 36 tests passed** in the official harness, every `[F9]`
 - **The `std::vector` of 65,536 32-byte-aligned preimages** (about 15 MB, reallocated as it grows). PRIMEQUBIC's guess. But the fuzz tests also use small vectors of `id` and of preimages, and they pass in the official harness, so an aligned container alone doesn't crash. If this was the cause, the size or the reallocation must matter.
 - **The attacker's balance of 10^16 QU**, above core's `MAX_AMOUNT` (10^15). Less likely, because PRIMEQUBIC's own F9 check funds above 10^15 and never crashed.
 
+**To confirm the cause:** [docs/CRASH-DIAGNOSIS.md](docs/CRASH-DIAGNOSIS.md) describes a diagnostic suite, `ContractQPQVCrashDiag` in `test/contract_qpqv_crashdiag.cpp`, with six variants that each change one ingredient:
+
+- the exact original;
+- the vector only;
+- the vector with `reserve()`, so it never reallocates;
+- the balance only;
+- the original without `getVault`;
+- the vector with no contract calls at all.
+
+The doc also gives a `cdb` command that captures the faulting instruction and the stack. The cause counts as confirmed only when the crashing variants point to one ingredient and the faulting instruction explains it. All six variants pass in the mock; they need to be run under MSVC.
+
 **Precautions for tests that run in the official harness** (until the cause is known):
 
 - no large containers of structs that contain `id`/`m256i`; rebuild values on the fly;
@@ -312,6 +323,7 @@ In run 47963472900 **all 36 tests passed** in the official harness, every `[F9]`
 ```
 ./scripts/run_tests.sh                                       # unit + fuzz (about 30 s)
 QPQV_FUZZ_SEEDS=100 ./scripts/run_tests.sh                   # deeper fuzz (about 1.5 min)
+./scripts/run_crashdiag.sh                                   # crash-diagnosis variants (mock; see docs/CRASH-DIAGNOSIS.md)
 ./scripts/run_mutations.sh                                   # mutation testing
 ```
 
@@ -326,6 +338,8 @@ contracts/QPQV.h               the contract, with the full spec in its header co
 test/contract_qpqv.cpp         unit tests (written for the qubic/core harness API)
 test/contract_qpqv_fuzz.cpp    fuzz tests
 test/qpqv_test_helpers.h       shared fixture
+test/contract_qpqv_crashdiag.cpp  diagnostic variants for the official-harness crash (run on demand)
+docs/CRASH-DIAGNOSIS.md        how to run them under MSVC and read the result
 harness/                       Linux mock of the qubic/core test harness + QPI, portable K12
 tools/mutate.py                mutation testing
 patches/                       contract_def.h registration and test CMake patch for qubic/core
