@@ -9,7 +9,7 @@ A draft Qubic smart contract **designed** to keep QU safe from:
 > Using K12 does not by itself make an authorisation protocol secure. This project does **not** claim to be "quantum-safe": the protocol still needs its own analysis and an independent cryptographic review.
 
 > **Status: draft v3.3. Not audited.**
-> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). v3.2 then passed `contract-verify` and 29 of 31 tests in the official harness; the 2 failures were in the test setup and are fixed in v3.3. v3.3 (`9d6c9ea`) passed `contract-verify` and **33 of 34** tests in the official harness. The remaining one crashes there, but not in the mock, and is under investigation (see [Open: official-harness crash](#open-official-harness-crash)).
+> Version 2 (commit `265daf2`) was run by PRIMEQUBIC through `qubic/contract-verify` and the official qubic/core GoogleTest harness (MSVC). The contract passed both checks. Their review found contract defects, which are fixed in v3 and v3.1 (see [External review](#external-review-primequbic)). v3.2 then passed `contract-verify` and 29 of 31 tests in the official harness; the 2 failures were in the test setup and are fixed in v3.3. v3.3 (`9d6c9ea`) passed `contract-verify` and 33 of 34 tests in the official harness; one test crashed there. With the test-only changes in `e501e39` (contract unchanged), **all 36 tests pass in the official harness** (run 47963472900), along with PRIMEQUBIC's own F1, F2 and F9 checks (see [Official-harness crash (resolved)](#official-harness-crash-resolved)).
 > Fees, delays and table sizes are placeholders for a computor vote.
 
 ---
@@ -140,7 +140,7 @@ Unless stated otherwise, the results below are for **v3**, run on Linux with the
 
 The official-harness results for v2 are in [External review](#external-review-primequbic).
 
-### Unit tests: 33, all passing in the mock
+### Unit tests: 33, all passing in the mock and in the official harness
 
 | Test | What it proves |
 |---|---|
@@ -172,7 +172,7 @@ The official-harness results for v2 are in [External review](#external-review-pr
 | PlainTransferByMistakeIsSentBack | QU sent straight to the contract address come back to the sender in full; no vault is touched |
 | UnsolicitedQuFromContractsAreBookedNotLost | QU from another contract (a transfer, a donation, or a plain transfer that can't be returned) go to the fee pool; the books stay exact |
 | ProcedureRewardsAreNotCountedTwice | Invocation rewards, which also pass through the incoming-transfer callback, are booked once, by the procedure |
-| ReviewF9PinnedCommitsCannotFillCommitTable | *(review F9)* After an attempt to fill the commit table with pinned commits, the table has room again after expiry, and an owner still commits and withdraws. Prints flushed step markers. **Crashes in the official harness on v3.3** (see below) |
+| ReviewF9PinnedCommitsCannotFillCommitTable | *(review F9)* After an attempt to fill the commit table with pinned commits, the table has room again after expiry, and an owner still commits and withdraws. Prints flushed step markers. Crashed in the official harness at `9d6c9ea`; passes from `e501e39` (see below) |
 | DiagGetVaultOnPinnedVaultAfterEndEpochSmall | *(diagnostic)* The same steps with 3 commits instead of 65,536: shows whether scale matters for the crash |
 | DiagGetVaultOnPinnedVaultWithoutEndEpoch | *(diagnostic)* The full-size attack without `END_EPOCH`: shows whether `END_EPOCH` on a full table matters |
 | PinSlotKeepsOldestCommitAndIsReleasedOnLockChange | The oldest too-early commit keeps the vault's pin slot (a displaced one gets its deposit back), a pinned commit can still be used, and an unused pin is released, with its deposit, when the lock changes |
@@ -278,23 +278,31 @@ Mutation testing has found three test gaps so far, all now covered:
 - **Envelope layout:** the commit record is exactly 224 bytes with no hidden padding (checked at compile time). The tests found and fixed an earlier padding bug, where the record had grown from 152 to 160 bytes.
 - **K12:** the harness's K12 matches pycryptodome on the empty-input test vector and on a 152-byte message.
 
-### Open: official-harness crash
+### Official-harness crash (resolved)
 
-In PRIMEQUBIC's run 47958219139 (v3.3, MSVC), `ReviewF9PinnedCommitsCannotFillCommitTable` printed `commits left after expiry: 0 / 65536`. It then stopped with `SEH exception 0xc0000005` (access violation). The same test passes in the mock on Linux and macOS, and PRIMEQUBIC's own F9 check (the same attack, without calling `getVault` on the attacker's vault) passes in the official harness.
+In PRIMEQUBIC's run 47958219139 (`9d6c9ea`, MSVC), `ReviewF9PinnedCommitsCannotFillCommitTable` stopped with `SEH exception 0xc0000005` (access violation) right after its "commits left" line. It passed in the mock on Linux and macOS.
 
-Not yet known: whether the cause is in the contract, in the test, or in the harness. An access violation is a different category from a failed check, so this stays open until it is explained. What was checked or changed so far:
+Commit `e501e39` changed only the test:
 
-- **Ruled out by reading core:** core's `HashMap::removeByIndex` doesn't reorganise the table, so deleting entries during the `END_EPOCH` loop is safe. The cleanup scratchpad is sized to the whole spectrum, so it's larger than QPQV's tables. The test build is C++20, so aligned allocation is available.
-- **A hypothesis to check:** if the contract were in an error state, core's `callFunction` would copy from an unset output buffer and crash in exactly this way. Against it: `getInfo` returned normally just before the crash.
-- **Changed for the next run:**
-  - The test no longer keeps 65,536 preimages in a `std::vector`; it rebuilds them from the index.
-  - It funds the attacker with 10^13 QU instead of 10^16, which was above core's `MAX_AMOUNT` of 10^15.
-  - It prints a flushed marker before each step.
-  - Two diagnostic tests split the remaining causes: scale, and `END_EPOCH`.
+- 65,536 preimages are no longer kept in a `std::vector`; they're rebuilt from the index;
+- the attacker is funded with 10^13 QU instead of 10^16;
+- flushed step markers were added, plus two diagnostic tests.
+
+In run 47963472900 **all 36 tests passed** in the official harness, every `[F9]` marker printed through "end of test body", and both diagnostic tests passed. The contract was not changed.
+
+**Cause: not confirmed.** Two changes went in together, and neither was tested on its own:
+
+- **The `std::vector` of 65,536 32-byte-aligned preimages** (about 15 MB, reallocated as it grows). PRIMEQUBIC's guess. But the fuzz tests also use small vectors of `id` and of preimages, and they pass in the official harness, so an aligned container alone doesn't crash. If this was the cause, the size or the reallocation must matter.
+- **The attacker's balance of 10^16 QU**, above core's `MAX_AMOUNT` (10^15). Less likely, because PRIMEQUBIC's own F9 check funds above 10^15 and never crashed.
+
+**Precautions for tests that run in the official harness** (until the cause is known):
+
+- no large containers of structs that contain `id`/`m256i`; rebuild values on the fly;
+- keep test balances at or below `MAX_AMOUNT`.
 
 ### Not run yet
 
-- **v3.3** in the official qubic/core harness and `qubic/contract-verify`. v2 passed both in PRIMEQUBIC's CI, and they offered to run later commits. `RefusedPayoutLeavesVaultAndClaimUntouched` uses a different refusing destination in the official harness (QPUMP before its construction epoch), and that branch hasn't been compiled there yet.
+- Nothing is outstanding in the official harness: from `e501e39`, all 36 tests and `qubic/contract-verify` pass there. That includes `RefusedPayoutLeavesVaultAndClaimUntouched`, which uses a different refusing destination there (QPUMP before its construction epoch).
 - An audit, and an independent cryptographic review.
 
 ---

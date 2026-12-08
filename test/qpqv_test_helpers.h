@@ -1,4 +1,12 @@
 // Shared fixture and helpers for QPQV tests.
+//
+// Rules for tests that must also run in the official qubic/core harness (MSVC):
+//   - no LARGE containers of structs that contain id / m256i (32-byte aligned); rebuild values on
+//     the fly instead (a test that stored 65,536 preimages crashed there; small ones in the fuzzers
+//     pass, and the exact cause is not confirmed);
+//   - keep balances at or below core MAX_AMOUNT (10^15);
+//   - check that a call was executed (helpers return QPQV_TEST_NOT_EXECUTED otherwise) and fund callers;
+//   - run at QPQV's construction epoch (the fixture does this).
 #pragma once
 
 #include "contract_testing.h"
